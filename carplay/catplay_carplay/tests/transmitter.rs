@@ -13,7 +13,7 @@ use catplay_carplay::{
         AirPlayReceiverProfile, AirPlayReceiverSink,
         sink::{AirPlayReceiver, AirPlayServerShared},
     },
-    carplay_tx::{AirPlayTransmitterBootstrap, AirPlayTransmitterImpl},
+    carplay_tx::{AirPlayTransmitter, AirPlayTransmitterBootstrap, AirPlayTransmitterImpl, AirPlayTransmitterProxy},
     msg::{AudioFormat, AudioType, Display, InfoMessageResponse, StreamType},
     rtsp_frame::{RtspError, RtspResult},
     rtsp_session::RtspReceiver,
@@ -208,4 +208,37 @@ async fn setups_video_audio_streams() {
 
     // TODO assert result
     debug!("Paired!")
+}
+
+#[tokio::test]
+async fn closed_transmitter_stays_closed() {
+    let receiver = AirPlayReceiver::new(
+        "fake_iface",
+        MacAddr6::default(),
+        HomekitStorageFile::memory(),
+        None,
+        AirPlayServerShared::new(),
+        Box::new(MockSink {}),
+        AirPlayReceiverProfile::CarPlay,
+    );
+    let session = RtspReceiver::new(receiver);
+    let (rx, bind) = TcpHelper::accept_timeout(SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 1), 0), Duration::ZERO, session).unwrap();
+    let transmitter = AirPlayTransmitterProxy::connect(AirPlayTransmitterBootstrap {
+        homekit: HomekitStorageFile::memory(),
+        peer_ip: bind,
+        controller_features: vec![],
+        remote_homekit_id: None,
+    })
+    .await
+    .unwrap();
+
+    drop(rx);
+    let err = tokio::time::timeout(Duration::from_secs(5), transmitter.closed())
+        .await
+        .unwrap();
+    // Nobody was waiting when it closed this time
+    let again = tokio::time::timeout(Duration::from_secs(1), transmitter.closed())
+        .await
+        .expect("the error was lost");
+    assert_eq!(again, err);
 }
