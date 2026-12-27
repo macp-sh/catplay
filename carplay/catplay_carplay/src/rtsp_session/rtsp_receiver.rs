@@ -8,7 +8,7 @@ use bytes::BytesMut;
 use catplay_tokio::{CItem, TcpSession, TcpSink};
 use catplay_tracing::{strace, tracer::SessionTracer};
 use catplay_util::{AsyncShutdown, EventReconciler, EventSink, EventSleeper, EventToken};
-use log::{debug, warn};
+use log::{Level, debug, log, warn};
 
 use crate::{
     cipher::AirPlayCipherSaltType,
@@ -115,6 +115,15 @@ impl<T: RtspReceiverCallback> RtspReceiver<T> {
             local_addr: None,
         }
     }
+
+    /// iAP2 packets arrive in the hundreds, for example with cover art.
+    fn log_level(req: &RtspRequest) -> Level {
+        const IAP2: &[u8] = b"iAPSendMessage";
+        match req.url == "/command" && req.payload.windows(IAP2.len()).any(|window| window == IAP2) {
+            true => Level::Debug,
+            false => Level::Warn,
+        }
+    }
 }
 
 #[async_trait]
@@ -148,8 +157,9 @@ impl<T: RtspReceiverCallback> TcpSession for RtspReceiver<T> {
             };
 
             let start = Instant::now();
+            let level = Self::log_level(&req);
 
-            warn!("Received request: \n{req}");
+            log!(level, "Received request: \n{req}");
 
             #[cfg(feature = "tracing")]
             if let Some(tracer) = self.tracer.as_ref() {
@@ -204,7 +214,7 @@ impl<T: RtspReceiverCallback> TcpSession for RtspReceiver<T> {
                 strace!(tracer, "Sending response: \n{}", resp_for_trace);
             }
 
-            warn!("Sending response: \n{resp_to_send}");
+            log!(level, "Sending response: \n{resp_to_send}");
 
             sink.write(vec![resp_to_send.into()])?;
 

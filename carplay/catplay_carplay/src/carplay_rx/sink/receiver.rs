@@ -2,14 +2,17 @@ use async_trait::async_trait;
 use catplay_hap::{HomekitStorage, HomekitStorageRef};
 
 use catplay_iap2_client::{
-    CsmRemote,
+    CsmRemote, CsmSessionBox,
     tokio::{AsyncClient, AsyncClientDrain},
 };
 use catplay_mfi::MfiDevice;
-use catplay_plist::CachingSerializer;
+use catplay_plist::{CachingSerializer, PlistByteArray};
 use catplay_tokio::{TcpHelper, UdpHelper};
-use catplay_util::{AsyncShutdown, EventReconciler, EventSink, EventSleeper, futures_xordered::FuturesUnordered, mpsc, spawn_fork};
-use futures::{FutureExt, future::BoxFuture};
+use catplay_util::{
+    AbortOnDropHandle, AsyncShutdown, EventReconciler, EventSink, EventSleeper, event_select, futures_xordered::FuturesUnordered, mpsc,
+    spawn, spawn_fork,
+};
+use futures::future::BoxFuture;
 use log::{debug, error, info, trace, warn};
 use macaddr::MacAddr6;
 use std::{
@@ -31,9 +34,9 @@ use crate::{
     keep_alive::KeepAliveServer,
     modes::AirPlayModeState,
     msg::{
-        Command, CommandError, CommandIApSendMessage, ControllerFeature, ExtendedFeature, HevcInfo, InfoMessage, InfoMessageResponse,
-        InfoMessageTxtAirPlayResponse, InitialSetup, InitialSetupResponse, Setup, SetupResponse, StreamDescription, StreamDescriptionAudio,
-        StreamDescriptionResponse, StreamDescriptionScreen, StreamType, TeardownPayload,
+        Command, CommandError, CommandIApSendMessage, CommandType, ControllerFeature, ExtendedFeature, HevcInfo, InfoMessage,
+        InfoMessageResponse, InfoMessageTxtAirPlayResponse, InitialSetup, InitialSetupResponse, Setup, SetupResponse, StreamDescription,
+        StreamDescriptionAudio, StreamDescriptionResponse, StreamDescriptionScreen, StreamType, TeardownPayload,
     },
     pairing::PairingHelperRx,
     rtp::RtpReceiver,
@@ -63,7 +66,6 @@ impl AirPlayReceiverState {
 #[derive(AsyncShutdown, EventSleeper, EventReconciler)]
 #[reconcile_error(RtspError)]
 #[reconcile_func(reconcile_close_status, |e: AirPlayReceiverSessionError| RtspError::foreign(e))]
-#[reconcile_func(flush_iap2)]
 #[reconcile_func(reconcile_event_loop)]
 pub struct AirPlayReceiver {
     pub bind_ip: SocketAddr,
@@ -140,15 +142,81 @@ struct Streams {
 
     event_rtsp: Option<RtspQueue>,
 
-    #[sleep]
     #[shutdown(take)]
-    #[reconcile]
-    iap2: Option<AsyncClient>,
-    #[sleep]
-    iap2_drain: Option<AsyncClientDrain>,
+    iap2: Option<Iap2Tunnel>,
 
     handle: Option<AirPlayReceiverHandleRef>,
 }
+
+/// The iAP2 link to the iPhone, whose packets travel as commands in both directions.
+///
+/// It has its own task because an answer can take a while (the MFi chip needs up to a second to sign), and
+/// because CarPlay itself works without it: when the link fails, only the tunnel ends.
+struct Iap2Tunnel {
+    incoming: mpsc::UnboundedSender<PlistByteArray>,
+    _task: AbortOnDropHandle<()>,
+}
+
+impl Iap2Tunnel {
+    fn new(session: CsmSessionBox, handle: AirPlayReceiverHandleRef) -> Self {
+        let (incoming, incoming_rx) = mpsc::unbounded();
+        let (client, drain) = AsyncClient::new(false, CsmRemote::airplay(), session);
+        Self {
+            incoming,
+            _task: spawn(Self::run(client, drain, incoming_rx, handle)),
+        }
+    }
+
+    fn receive(&self, data: PlistByteArray) {
+        if self.incoming.unbounded_send(data).is_err() {
+            debug!("Ignoring incoming iAP2 data because the tunnel has ended");
+        }
+    }
+
+    async fn run(
+        mut client: AsyncClient,
+        mut drain: AsyncClientDrain,
+        mut incoming: mpsc::UnboundedReceiver<PlistByteArray>,
+        handle: AirPlayReceiverHandleRef,
+    ) {
+        let mut answers = FuturesUnordered::<RtspFuture>::default();
+
+        loop {
+            if let Err(err) = client.reconcile().await {
+                warn!("iAP2 session with the iPhone is over, CarPlay goes on without it: {err}");
+                return;
+            }
+
+            if let Some(packet) = drain.take() {
+                match handle.send_command(Command::IApSendMessage(CommandIApSendMessage {
+                    data: packet.into_inner().into(),
+                })) {
+                    Ok(answer) => answers.push(answer),
+                    Err(err) => {
+                        error!("Failed to send iAP2 packet: {err}");
+                        return;
+                    }
+                }
+            }
+
+            match answers.take() {
+                Some(Ok(answer)) if answer.status != HttpStatus::Ok => {
+                    warn!("iPhone rejected iAP2 packet with status {}", answer.status);
+                }
+                Some(Err(err)) => error!("iPhone did not respond to iAP2 packet: {err}"),
+                _ => {}
+            }
+
+            event_select!(client, drain, incoming, answers);
+
+            if let Some(data) = incoming.take() {
+                client.read_frame_buf(&data);
+            }
+        }
+    }
+}
+
+impl AsyncShutdown for Iap2Tunnel {}
 
 #[async_trait]
 impl EventSink<RtspReceiverEvent<'_>, RtspReceiverEventResult> for AirPlayReceiver {
@@ -579,8 +647,8 @@ impl AirPlayReceiver {
         resp.set_plist(streams_resp)
     }
 
-    async fn init_iap2(&mut self, _handle: AirPlayReceiverHandleRef) {
-        let Some(_sink) = self.sink.open_iap2().await else {
+    async fn init_iap2(&mut self, handle: AirPlayReceiverHandleRef) {
+        let Some(session) = self.sink.open_iap2().await else {
             return;
         };
 
@@ -588,39 +656,7 @@ impl AirPlayReceiver {
             return;
         }
 
-        let (client, drain) = AsyncClient::new(false, CsmRemote::airplay(), _sink);
-        self.streams.iap2_drain.replace(drain);
-        self.streams.iap2.replace(client);
-    }
-
-    async fn flush_iap2(&mut self) -> RtspResult<()> {
-        if let Some(handle) = self.streams.handle.as_mut()
-            && let Some(drain) = self.streams.iap2_drain.as_mut()
-            && let Some(packet) = drain.take()
-        {
-            debug!("Forwarding iAP2 packet");
-            let response = handle.send_command(Command::IApSendMessage(CommandIApSendMessage {
-                data: packet.into_inner().into(),
-            }))?;
-            self.watch_iap2_response(response);
-        }
-
-        Ok(())
-    }
-
-    fn watch_iap2_response(&self, response: RtspFuture) {
-        self.event_loop.push(
-            async move {
-                match response.await {
-                    Ok(response) if response.status != HttpStatus::Ok => {
-                        warn!("iPhone rejected iAP2 packet with status {}", response.status);
-                    }
-                    Err(err) => error!("iPhone did not respond to iAP2 packet: {err}"),
-                    Ok(_) => {}
-                }
-            }
-            .boxed(),
-        );
+        self.streams.iap2.replace(Iap2Tunnel::new(session, handle));
     }
 
     async fn setup_screen(&mut self, stream: StreamDescriptionScreen) -> RtspResult<StreamDescriptionResponse> {
@@ -987,7 +1023,10 @@ impl AirPlayReceiver {
                 Ok(())
             }
             Ok(v) => {
-                warn!("Received command: {v:?}");
+                // Cover art arrives in hundreds of these
+                if v.get_type() != CommandType::IApSendMessage {
+                    warn!("Received command: {v:?}");
+                }
                 let next = self.handle_command(v).await?;
                 *resp = next;
                 resp.cseq = req.cseq; // User does not have to know the correct CSeq so we have to correct it
@@ -1013,8 +1052,8 @@ impl AirPlayReceiver {
                 Ok(RtspResponse::new(None, HttpStatus::Ok))
             }
             Command::IApSendMessage(cmd) => {
-                if let Some(iap2) = self.streams.iap2.as_mut() {
-                    iap2.read_frame_buf(&cmd.data);
+                if let Some(iap2) = self.streams.iap2.as_ref() {
+                    iap2.receive(cmd.data);
                 } else {
                     warn!("Ignoring incoming iAP2 data because pipe is inactive");
                 }
@@ -1034,36 +1073,28 @@ impl AirPlayReceiver {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rtsp_frame::RtspMethod;
-    use catplay_hap::HomekitStorageFile;
-
-    struct Sink;
-
-    impl AsyncShutdown for Sink {}
-    impl EventSleeper for Sink {}
-    impl EventReconciler for Sink {
-        type Error = RtspError;
-    }
-    impl crate::carplay_rx::AirPlayReceiverSink for Sink {}
+    use catplay_iap2_client::CsmSessionCallbacks;
 
     #[tokio::test]
     async fn iap2_response_is_awaited() {
-        let mut receiver = AirPlayReceiver::new(
+        let (queue, mut drain) = RtspQueue::fifo();
+        let handle = AirPlayReceiverHandleImpl::new(
+            Some(queue.clone()),
+            TimingClient::new().1,
+            mpsc::unbounded().0,
             "test",
-            MacAddr6::default(),
-            HomekitStorageFile::memory(),
-            None,
-            AirPlayServerShared::new(),
-            Box::new(Sink),
-            AirPlayReceiverProfile::CarPlay,
+            true,
+            mpsc::channel(1).0,
         );
-        let (queue, drain) = RtspQueue::fifo();
-        receiver.watch_iap2_response(queue.request_timeout(RtspRequest::new(RtspMethod::Post, "/command"), Duration::from_secs(10)));
+        let tunnel = Iap2Tunnel::new(Box::new(CsmSessionCallbacks::noop()), Arc::new(handle));
+
+        drain.sleep().await;
+        assert_eq!(drain.drain().len(), 1, "the first packet looks for the iPhone");
         assert_eq!(queue.size(), 1, "the response must still be expected");
 
         drain.feed(RtspResponse::new(None, HttpStatus::BadRequest));
-        receiver.event_loop.sleep().await;
-        assert!(receiver.event_loop.take().is_some());
+        tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(queue.size(), 0);
+        assert!(!tunnel._task.is_finished());
     }
 }

@@ -59,8 +59,8 @@ impl CommandsClient for RtspQueue {
     }
 
     fn send_command_caching(&self, cmd: &Command, timeout: Duration, serializer: &mut CachingSerializer) -> RtspResult<RtspFuture> {
-        // Touch input arrives many times a second.
-        if cmd.get_type() != CommandType::HidSendReport {
+        // Touch input arrives many times a second, and location every second.
+        if !matches!(cmd.get_type(), CommandType::HidSendReport | CommandType::IApSendMessage) {
             warn!("Event socket: -> {cmd:?}");
         }
 
