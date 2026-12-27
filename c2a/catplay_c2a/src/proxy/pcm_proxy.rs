@@ -18,7 +18,18 @@ struct ProxyState {
     control: Option<AudioRecorderControl>,
     playing: bool,
     recorder_ready: bool,
+    /// Mirrors [AudioRecorderControl::is_running], which nobody else changes, without its lock.
+    recorder_running: bool,
     stopped: bool,
+}
+
+impl ProxyState {
+    fn pause_recorder(&mut self) {
+        self.recorder_running = false;
+        if let Some(control) = self.control.as_ref() {
+            control.pause();
+        }
+    }
 }
 
 #[derive(Default)]
@@ -31,17 +42,16 @@ impl ProxyShared {
     fn stop(&self) {
         let mut state = self.state.lock().unwrap();
         state.stopped = true;
-        if let Some(control) = state.control.as_ref() {
-            control.pause();
-        }
+        state.pause_recorder();
         state.source = None;
         state.destination = None;
         drop(state);
         self.wake.notify_one();
     }
 
-    /// No user callbacks run under this lock. The worker exclusively accesses
-    /// both ring endpoints; lifecycle callbacks only update state and wake it.
+    /// No user callbacks run under this lock. Both ring endpoints are only
+    /// accessed here. New audio is moved right away on the thread that received
+    /// it; everything else only updates state and wakes the worker.
     fn synchronize(&self) -> bool {
         let mut state = self.state.lock().unwrap();
         if state.stopped {
@@ -53,6 +63,7 @@ impl ProxyShared {
             control,
             playing,
             recorder_ready,
+            recorder_running,
             ..
         } = &mut *state;
         if let (Some(source), Some(destination), Some(control)) = (source, destination, control) {
@@ -61,7 +72,8 @@ impl ProxyShared {
                 if transferred > 0 {
                     control.added_data_to_ring();
                 }
-                if !control.is_running() {
+                if !*recorder_running {
+                    *recorder_running = true;
                     control.start();
                 }
             }
@@ -119,9 +131,18 @@ impl AudioPlayer for PcmProxyPlayer {
     }
 
     fn on_event(&mut self, event: AudioPlayerEvent) {
-        if event == AudioPlayerEvent::Stop {
-            self.shared.stop();
-            return;
+        match event {
+            AudioPlayerEvent::Stop => {
+                self.shared.stop();
+                return;
+            }
+            // Once per packet
+            AudioPlayerEvent::AddedDataToRing => {
+                self.shared.synchronize();
+                return;
+            }
+            AudioPlayerEvent::Anchor => return,
+            AudioPlayerEvent::Start | AudioPlayerEvent::Pause => {}
         }
         let mut state = self.shared.state.lock().unwrap();
         if state.stopped {
@@ -131,12 +152,9 @@ impl AudioPlayer for PcmProxyPlayer {
             AudioPlayerEvent::Start => state.playing = true,
             AudioPlayerEvent::Pause => {
                 state.playing = false;
-                if let Some(control) = state.control.as_ref() {
-                    control.pause();
-                }
+                state.pause_recorder();
             }
-            AudioPlayerEvent::Anchor | AudioPlayerEvent::AddedDataToRing => {}
-            AudioPlayerEvent::Stop => unreachable!(),
+            AudioPlayerEvent::Anchor | AudioPlayerEvent::AddedDataToRing | AudioPlayerEvent::Stop => unreachable!(),
         }
         drop(state);
         self.shared.wake.notify_one();
@@ -183,11 +201,18 @@ impl AudioRecorder for PcmProxyRecorder {
             AudioRecorderEvent::Start => state.recorder_ready = true,
             AudioRecorderEvent::Pause => {
                 state.recorder_ready = false;
-                if let Some(control) = state.control.as_ref() {
-                    control.pause();
+                state.pause_recorder();
+            }
+            // Once per packet, but only of use after the destination was too full to take everything
+            AudioRecorderEvent::DrainedDataFromRing => {
+                let waiting = state
+                    .source
+                    .as_mut()
+                    .is_some_and(|source| source.stat().readable > 0);
+                if !waiting {
+                    return;
                 }
             }
-            AudioRecorderEvent::DrainedDataFromRing => {}
             AudioRecorderEvent::Stop => unreachable!(),
         }
         drop(state);
@@ -344,5 +369,30 @@ mod tests {
         assert!(!player.shared.synchronize());
         assert!(!control.is_running());
         assert_eq!(output.stat().readable, capacity);
+    }
+
+    #[tokio::test]
+    async fn new_audio_reaches_the_recorder_without_the_worker() {
+        let (mut player, mut recorder) = PcmProxyPlayer::pair();
+        let (mut input, source) = RingBuffer::spsc(8192);
+        let (destination, mut output) = RingBuffer::spsc(8192);
+        let control = AudioRecorderControl::default();
+        player.init(source, format()).unwrap();
+        recorder
+            .init(destination, format(), control.clone())
+            .unwrap();
+        player.on_event(AudioPlayerEvent::Start);
+        recorder.on_event(AudioRecorderEvent::Start);
+
+        // Never yields, so the worker doesn't run
+        for round in 1..=3 {
+            input.write(&[round; 704]);
+            player.on_event(AudioPlayerEvent::AddedDataToRing);
+            let mut received = [0; 704];
+            output.read(&mut received).unwrap();
+            assert_eq!(received, [round; 704]);
+            recorder.on_event(AudioRecorderEvent::DrainedDataFromRing);
+        }
+        assert!(control.is_running());
     }
 }
