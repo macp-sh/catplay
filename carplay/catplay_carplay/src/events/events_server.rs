@@ -14,7 +14,7 @@ use log::{debug, warn};
 
 use crate::{
     cipher::AirPlayCipherSaltType,
-    msg::{Command, CommandError},
+    msg::{Command, CommandError, CommandType},
     rtsp_frame::{HttpStatus, RtspError, RtspResponse, RtspResult},
     rtsp_transport::{AirPlayTransportCodec, RtspFrame},
 };
@@ -119,7 +119,11 @@ impl<T: EventServerCallback> EventsServer<T> {
 
     pub fn drain_next_response(&mut self, sink: &mut dyn TcpSink<Self>) -> RtspResult<()> {
         if let Some(resp) = self.next_response.take() {
-            warn!("Writing response -> {resp}");
+            if resp.status == HttpStatus::Ok {
+                debug!("Writing response -> {resp}");
+            } else {
+                warn!("Writing response -> {resp}");
+            }
             sink.write(vec![resp.into()])?;
         }
 
@@ -156,8 +160,6 @@ impl<T: EventServerCallback> TcpSession for EventsServer<T> {
                 return Err(RtspError::ProtocolViolationGeneric);
             };
 
-            warn!("Received event frame <- {request}");
-
             let id = self.next_id;
             self.next_id += 1;
 
@@ -169,6 +171,10 @@ impl<T: EventServerCallback> TcpSession for EventsServer<T> {
 
             match Command::deserialize_caching(&request.payload, &mut self.serializer) {
                 Ok(cmd) => {
+                    // Touch input arrives many times a second.
+                    if cmd.get_type() != CommandType::HidSendReport {
+                        warn!("Received event command <- {cmd:?}");
+                    }
                     self.pending.push_back((id, cmd));
                     self.pump_inflight();
                 }

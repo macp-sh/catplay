@@ -4,11 +4,11 @@ use async_trait::async_trait;
 use catplay_plist::CachingSerializer;
 use catplay_tokio::{CItem, TcpSession, TcpSink};
 use catplay_util::{AsyncShutdown, EventSleeper};
-use log::warn;
+use log::{debug, warn};
 
 use crate::{
     cipher::AirPlayCipherSaltType,
-    msg::Command,
+    msg::{Command, CommandType},
     rtsp_frame::{RtspDrain, RtspError, RtspFuture, RtspMethod, RtspQueue, RtspRequest, RtspResult},
     rtsp_transport::{AirPlayTransportCodec, RtspFrame},
 };
@@ -59,6 +59,11 @@ impl CommandsClient for RtspQueue {
     }
 
     fn send_command_caching(&self, cmd: &Command, timeout: Duration, serializer: &mut CachingSerializer) -> RtspResult<RtspFuture> {
+        // Touch input arrives many times a second.
+        if cmd.get_type() != CommandType::HidSendReport {
+            warn!("Event socket: -> {cmd:?}");
+        }
+
         let ev = cmd
             .serialize_caching(serializer)
             .map_err(RtspError::SerializationFailed)?;
@@ -90,7 +95,7 @@ impl TcpSession for EventsClient {
     async fn on_msg(&mut self, _sink: &mut dyn TcpSink<Self>, msgs: CItem<Self::Codec>) -> RtspResult<()> {
         for msg in msgs {
             if let RtspFrame::Response(resp) = msg {
-                warn!("Event socket: <- {resp}");
+                debug!("Event socket: <- {resp}");
                 self.rtsp_drain.feed(resp);
             }
         }
@@ -99,7 +104,7 @@ impl TcpSession for EventsClient {
 
     async fn reconcile(&mut self, _sink: &mut dyn TcpSink<Self>) -> RtspResult<()> {
         for req in self.rtsp_drain.drain() {
-            warn!("Event socket: -> {}", &req);
+            debug!("Event socket: -> {}", &req);
             _sink.write(vec![req.into()])?;
         }
 
