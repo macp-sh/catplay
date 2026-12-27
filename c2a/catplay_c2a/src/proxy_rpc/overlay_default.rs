@@ -74,6 +74,11 @@ impl OverlayPolicy for OverlayPolicyDefault {
     }
 
     fn on_hid_interact(&mut self) -> bool {
+        // The pairing prompt isn't on screen while an iPhone is connected, so this input is meant for the iPhone.
+        if self.peer != OverlayPeerState::Unconnected {
+            return true;
+        }
+
         if let Some(req) = self
             .bluez
             .as_ref()

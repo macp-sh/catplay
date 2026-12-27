@@ -55,8 +55,7 @@ impl HidForwarder {
             }
             Some(Err(err)) => {
                 error!("iPhone failed to respond to HID report: {err}");
-                self.phone
-                    .close(RtspError::UnexpectedState("Sanity violation: command timeout".into()));
+                self.close("Sanity violation: command timeout");
             }
             _ => {}
         }
@@ -76,10 +75,15 @@ impl HidForwarder {
             Ok(response) => self.inflight.push_back(response),
             Err(err) => {
                 error!("Failed to schedule HID report: {err}");
-                self.phone
-                    .close(RtspError::UnexpectedState("Sanity violation: failed to schedule command".into()));
+                self.close("Sanity violation: failed to schedule command");
             }
         }
+    }
+
+    /// Drops what is waiting, or every queued report would be sent to the closed session and fail one by one.
+    fn close(&mut self, reason: &str) {
+        self.queue.pending.clear();
+        self.phone.close(RtspError::UnexpectedState(reason.into()));
     }
 }
 
@@ -386,12 +390,15 @@ mod tests {
     #[tokio::test]
     async fn lost_response_closes_the_phone_session() {
         let (mut forwarder, phone, mut drain) = forwarder();
-        forwarder.push(touch(true, 1));
+        for x in 0..10 {
+            forwarder.push(button(x));
+        }
 
         drain.close();
         forwarder.inflight_mut().sleep().await;
         forwarder.reconcile();
 
         assert!(*phone.closed.lock().unwrap());
+        assert_eq!(phone.sent.lock().unwrap().len(), MAX_INFLIGHT);
     }
 }
