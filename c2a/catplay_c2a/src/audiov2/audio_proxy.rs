@@ -16,7 +16,7 @@ impl AudioProxyUtil {
     pub async fn open_audio(
         car: AirPlayTransmitterProxyRef,
         _latency: Duration,
-        mut stream_type: StreamType,
+        stream_type: StreamType,
         audio_type: AudioType,
         audio_format: AudioFormat,
         pcm_format: AudioStreamBasicDescription,
@@ -45,14 +45,7 @@ impl AudioProxyUtil {
 
         let player_guard = audio_pair.0.guard.clone();
 
-        if stream_type == StreamType::MainHighAudio {
-            stream_type = StreamType::MainAudio;
-        }
-
-        let mut pcm_latency = Duration::from_millis(32); // 75 too small
-        if stream_type == StreamType::MainHighAudio {
-            pcm_latency = Duration::from_millis(75);
-        }
+        let (stream_type, pcm_latency) = Self::car_stream(stream_type);
 
         let guard_fut = car.setup_audio(
             pcm_latency,
@@ -69,5 +62,29 @@ impl AudioProxyUtil {
         player_guard.lock().unwrap().replace(guard);
 
         Ok((Box::new(audio_pair.0), pending_mic))
+    }
+
+    /// The stream type and latency to set up towards the car for a stream of the iPhone.
+    fn car_stream(iphone: StreamType) -> (StreamType, Duration) {
+        match iphone {
+            StreamType::MainHighAudio => (StreamType::MainAudio, Duration::from_millis(75)),
+            other => (other, Duration::from_millis(32)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn main_high_audio_gets_its_longer_latency() {
+        assert_eq!(
+            AudioProxyUtil::car_stream(StreamType::MainHighAudio),
+            (StreamType::MainAudio, Duration::from_millis(75))
+        );
+        for stream_type in [StreamType::MainAudio, StreamType::AltAudio] {
+            assert_eq!(AudioProxyUtil::car_stream(stream_type), (stream_type, Duration::from_millis(32)));
+        }
     }
 }
