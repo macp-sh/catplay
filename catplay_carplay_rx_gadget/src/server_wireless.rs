@@ -18,7 +18,10 @@ use catplay_util::{
 use log::{debug, error, info, trace, warn};
 use macaddr::MacAddr6;
 
-use crate::{CarPlayServerSession, CarPlaySessionIdentity};
+use crate::{
+    CarPlayServerSession, CarPlaySessionIdentity,
+    unglitch::{UnglitchConfig, Unglitcher},
+};
 
 /// CarPlay HeadUnit (Wireless)
 pub struct CarPlayWirelessGadget<T: AirPlayReceiverSink> {
@@ -57,6 +60,8 @@ pub struct CarPlayWirelessGadget<T: AirPlayReceiverSink> {
     bt_last_connect_cached: Option<MacAddr6>,
 
     burst_wakeups: bool,
+
+    unglitcher: Unglitcher,
 }
 
 impl<T: AirPlayReceiverSink> CarPlayWirelessGadget<T> {
@@ -101,6 +106,7 @@ impl<T: AirPlayReceiverSink> CarPlayWirelessGadget<T> {
                 bt_last_connect_cache_loaded: false,
                 bt_last_connect_cached: None,
                 burst_wakeups: false,
+                unglitcher: Unglitcher::new(UnglitchConfig::for_iface(iface)),
             },
             Ok(LocalState::Initial),
         )
@@ -222,6 +228,50 @@ impl<T: AirPlayReceiverSink> CarPlayWirelessGadget<T> {
         }
     }
 
+    /// Keeps calling the iPhone over Bluetooth until it answers.
+    fn page_iphone(hci: String, peer_mac: MacAddr6) -> AbortOnDropHandle<()> {
+        spawn(async move {
+            const INVITE_DEADLINE: Duration = Duration::from_millis(60000);
+            const INVITE_RETRY: Duration = Duration::from_millis(100);
+            // After the first minute, keep paging at a lower duty cycle so a phone that
+            // arrives late (or turns Bluetooth on late) still gets reconnected. The task is
+            // dropped, and the paging stops, once a session is received.
+            const INVITE_RETRY_SLOW: Duration = Duration::from_millis(10000);
+
+            let invite_deadline = Instant::now() + INVITE_DEADLINE;
+            let mut last_err = None;
+            let mut slow = false;
+
+            loop {
+                match BluetoothManager::invite_iphone(&hci, &peer_mac).await {
+                    Ok(_) => {
+                        info!("Successful reconnect to iPhone peer {peer_mac}");
+                        return;
+                    }
+                    Err(err) => {
+                        last_err.replace(err);
+                    }
+                }
+
+                let remaining = invite_deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    if !slow {
+                        slow = true;
+                        if let Some(err) = last_err.as_ref() {
+                            warn!(
+                                "Failed to reconnect to iPhone peer {peer_mac} before invite deadline: {err:?}; retrying every {INVITE_RETRY_SLOW:?}"
+                            );
+                        }
+                    }
+                    sleep(INVITE_RETRY_SLOW).await;
+                    continue;
+                }
+
+                sleep(remaining.min(INVITE_RETRY)).await;
+            }
+        })
+    }
+
     fn find_active_session(&mut self) -> Option<AirPlayReceiverHandleRef> {
         if let Some(session) = self.shared.borrow()
             && self.iface == session.iface()
@@ -239,6 +289,7 @@ impl<T: AirPlayReceiverSink> CarPlayWirelessGadget<T> {
 
 impl<T: AirPlayReceiverSink> AsyncShutdown for CarPlayWirelessGadget<T> {
     async fn shutdown(&mut self) {
+        self.unglitcher.cancel().await;
         self.server.take().shutdown().await;
 
         self.bluetooth.take();
@@ -275,6 +326,13 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
             }
             self.bluetooth.take();
             self.last_mac.take();
+        }
+
+        if !matches!(new, Ok(LocalState::Inviting)) {
+            self.unglitcher.cancel().await;
+        }
+        if matches!(new, Ok(LocalState::Receiving)) {
+            self.unglitcher.on_session();
         }
 
         self.burst_wakeups = match new {
@@ -446,6 +504,7 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
                 );
 
                 self.last_mac.replace(*mac);
+                self.unglitcher.recover().await;
                 server
                     .bind()
                     .await
@@ -471,49 +530,8 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
             }
             LocalState::StartingLastConnect { hci, peer_mac, .. } => {
                 if self.last_bt_peer_task.is_none() {
-                    let hci = hci.clone();
-                    let peer_mac = *peer_mac;
-                    let task = spawn(async move {
-                        const INVITE_DEADLINE: Duration = Duration::from_millis(60000);
-                        const INVITE_RETRY: Duration = Duration::from_millis(100);
-                        // After the first minute, keep paging at a lower duty cycle so a phone that
-                        // arrives late (or turns Bluetooth on late) still gets reconnected. The task is
-                        // dropped, and the paging stops, once a session is received.
-                        const INVITE_RETRY_SLOW: Duration = Duration::from_millis(10000);
-
-                        let invite_deadline = Instant::now() + INVITE_DEADLINE;
-                        let mut last_err = None;
-                        let mut slow = false;
-
-                        loop {
-                            match BluetoothManager::invite_iphone(&hci, &peer_mac).await {
-                                Ok(_) => {
-                                    info!("Successful reconnect to iPhone peer {peer_mac}");
-                                    return;
-                                }
-                                Err(err) => {
-                                    last_err.replace(err);
-                                }
-                            }
-
-                            let remaining = invite_deadline.saturating_duration_since(Instant::now());
-                            if remaining.is_zero() {
-                                if !slow {
-                                    slow = true;
-                                    if let Some(err) = last_err.as_ref() {
-                                        warn!(
-                                            "Failed to reconnect to iPhone peer {peer_mac} before invite deadline: {err:?}; retrying every {INVITE_RETRY_SLOW:?}"
-                                        );
-                                    }
-                                }
-                                sleep(INVITE_RETRY_SLOW).await;
-                                continue;
-                            }
-
-                            sleep(remaining.min(INVITE_RETRY)).await;
-                        }
-                    });
-                    self.last_bt_peer_task.replace(task);
+                    self.last_bt_peer_task
+                        .replace(Self::page_iphone(hci.clone(), *peer_mac));
                 }
                 match self.invites_blocked {
                     true => LocalState::Passive.into(),
@@ -531,10 +549,27 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
 
                 server.start_inviting();
 
-                match self.invites_blocked {
-                    true => LocalState::Passive.into(),
-                    false => LocalState::Inviting.into(),
+                if self.invites_blocked {
+                    return LocalState::Passive.into();
                 }
+
+                let now = Instant::now();
+                let invites = server.invites().accepted(now);
+                if let Some(peer) = self.unglitcher.reconcile(invites, &self.shared, now).await {
+                    server.invites().reset();
+                    server.reannounce();
+                    if let Some(mac) = peer
+                        .bt_mac
+                        .or_else(|| self.get_bt_last_connect())
+                        .or(self.last_bt_peer)
+                    {
+                        info!("iPhone was off the Wi-Fi, calling it over Bluetooth at {mac}");
+                        self.last_bt_peer_task
+                            .replace(Self::page_iphone(self.hci.clone(), mac));
+                    }
+                }
+
+                LocalState::Inviting.into()
             }
             LocalState::Receiving | LocalState::Passive => {
                 let Some(server) = self.server.as_mut() else {
@@ -576,9 +611,14 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use catplay_carplay::rtsp_frame::RtspError;
+    use crate::hostapd::fake::FakeHostapd;
+    use catplay_carplay::{
+        carplay_rx::sink::{AirPlayReceiverHandleImpl, AirPlaySessionGuard},
+        clock::TimingClient,
+        rtsp_frame::RtspError,
+    };
     use catplay_hap::HomekitStorageFile;
-    use catplay_util::EventReconciler;
+    use catplay_util::{EventReconciler, mpsc};
 
     struct Sink;
 
@@ -604,6 +644,119 @@ mod tests {
             Some(file),
             || Sink,
         )
+    }
+
+    const PHONE: MacAddr6 = MacAddr6::new(0x5a, 1, 2, 3, 4, 5);
+
+    /// A gadget that is inviting, without Bluetooth and Bonjour.
+    fn inviting(hostapd: &FakeHostapd, grace: Duration) -> Reconciler<CarPlayWirelessGadget<Sink>> {
+        let mut gadget = gadget("/nonexistent/cache");
+        *gadget.state_mut() = LocalState::Inviting.into();
+        let child = gadget.child_mut();
+        child.server = Some(AirPlayServer::new(
+            0,
+            MacAddr6::nil(),
+            "wlan0",
+            HomekitStorageFile::memory(),
+            None,
+            child.shared.clone(),
+            AirPlayReceiverProfile::CarPlay,
+            || Sink,
+        ));
+        child.unglitcher = Unglitcher::new(UnglitchConfig {
+            hostapd: hostapd.ctrl.clone(),
+            grace,
+            hold: Duration::from_millis(200),
+            ..UnglitchConfig::for_iface("wlan0")
+        });
+        gadget
+    }
+
+    fn accept_invites(gadget: &mut Reconciler<CarPlayWirelessGadget<Sink>>, count: usize) {
+        let invites = gadget.child().server.as_ref().unwrap().invites();
+        for _ in 0..count {
+            invites.on_accepted(Some(MacAddr6::new(1, 2, 3, 4, 5, 6)), &[], Instant::now());
+        }
+    }
+
+    async fn run_for(gadget: &mut Reconciler<CarPlayWirelessGadget<Sink>>, duration: Duration) {
+        let end = Instant::now() + duration;
+        while Instant::now() < end {
+            let _ = gadget.reconcile().await;
+            sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    fn start_session(gadget: &Reconciler<CarPlayWirelessGadget<Sink>>) -> AirPlaySessionGuard {
+        let handle = AirPlayReceiverHandleImpl::new(None, TimingClient::new().1, mpsc::unbounded().0, "wlan0", true, mpsc::channel(1).0);
+        gadget.child().shared.lock(Arc::new(handle)).unwrap()
+    }
+
+    #[tokio::test]
+    async fn iphone_that_never_connects_is_unglitched_once() {
+        let hostapd = FakeHostapd::start(&[PHONE]);
+        let mut gadget = inviting(&hostapd, Duration::from_millis(100));
+
+        accept_invites(&mut gadget, 1);
+        run_for(&mut gadget, Duration::from_millis(150)).await;
+        assert!(hostapd.commands().is_empty(), "one accepted invite is normal");
+
+        accept_invites(&mut gadget, 1);
+        run_for(&mut gadget, Duration::from_millis(100)).await;
+        assert_eq!(hostapd.denied(), [PHONE]);
+        assert!(gadget.child().last_bt_peer_task.is_none(), "too early to call it");
+
+        run_for(&mut gadget, Duration::from_millis(200)).await;
+        assert!(hostapd.denied().is_empty());
+        assert!(gadget.child().last_bt_peer_task.is_some());
+        let commands = hostapd.commands().len();
+
+        // It has come back but still does not connect
+        accept_invites(&mut gadget, 5);
+        run_for(&mut gadget, Duration::from_millis(200)).await;
+        assert_eq!(hostapd.commands().len(), commands, "cooldown was ignored");
+    }
+
+    #[tokio::test]
+    async fn session_ends_the_ban_and_prevents_another() {
+        let hostapd = FakeHostapd::start(&[PHONE]);
+        let mut gadget = inviting(&hostapd, Duration::ZERO);
+        accept_invites(&mut gadget, 2);
+        run_for(&mut gadget, Duration::from_millis(100)).await;
+        assert_eq!(hostapd.denied(), [PHONE]);
+
+        let session = start_session(&gadget);
+        let _ = gadget.reconcile().await;
+        assert_eq!(gadget.state(), &Ok(LocalState::Receiving));
+        assert!(hostapd.denied().is_empty());
+
+        let commands = hostapd.commands().len();
+        accept_invites(&mut gadget, 5);
+        run_for(&mut gadget, Duration::from_millis(100)).await;
+        assert_eq!(hostapd.commands().len(), commands, "touched the Wi-Fi during a session");
+        drop(session);
+    }
+
+    #[tokio::test]
+    async fn leaving_the_inviting_state_ends_the_ban() {
+        let hostapd = FakeHostapd::start(&[PHONE]);
+        for shutdown in [false, true] {
+            let mut gadget = inviting(&hostapd, Duration::ZERO);
+            hostapd.state.lock().unwrap().stations = vec![PHONE];
+            accept_invites(&mut gadget, 2);
+            run_for(&mut gadget, Duration::from_millis(100)).await;
+            assert_eq!(hostapd.denied(), [PHONE]);
+
+            match shutdown {
+                true => gadget.shutdown().await,
+                false => {
+                    gadget.child_mut().set_invites_blocked(true);
+                    let _ = gadget.reconcile().await;
+                    assert_eq!(gadget.state(), &Ok(LocalState::Passive));
+                }
+            }
+            assert!(hostapd.denied().is_empty());
+        }
     }
 
     #[tokio::test]
