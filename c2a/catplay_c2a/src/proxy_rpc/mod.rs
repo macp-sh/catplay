@@ -2,6 +2,8 @@ mod audio_info;
 mod alt_screen_manager;
 mod car_manager;
 mod car_to_iphone_command_task;
+mod hid_forwarder;
+mod hid_touch_layout;
 mod modes_arbiter;
 mod overlay_default;
 mod overlay_manager;

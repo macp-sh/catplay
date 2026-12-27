@@ -26,7 +26,8 @@ use std::{
 use crate::{
     audiov2::AudioProxyUtil,
     proxy_rpc::{
-        AltScreenManager, ModesArbiter, TxAdapterOp, car_to_iphone_command_task::CarToIphoneCommandTask, overlay_manager::OverlayManager,
+        AltScreenManager, ModesArbiter, TxAdapterOp, car_to_iphone_command_task::CarToIphoneCommandTask, hid_forwarder::HidForwarder,
+        overlay_manager::OverlayManager,
     },
 };
 
@@ -39,6 +40,8 @@ pub struct CarManager {
     car_media_clock: MediaClockBox,
 
     iphone_peer: Option<IphonePeer>,
+    /// Present for as long as `iphone_peer` is.
+    hid: Option<HidForwarder>,
     /// Controller features enabled for the current iPhone session.
     iphone_features: Vec<ControllerFeature>,
     cmd_next: Option<CommandPending>,
@@ -103,6 +106,7 @@ impl CarManager {
             car_media_clock,
             car_had_record: false,
             iphone_peer: None,
+            hid: None,
             iphone_features: Default::default(),
             cmd_next: None,
             overlay,
@@ -184,6 +188,7 @@ impl CarManager {
             self.iphone_peer
                 .as_mut()
                 .map(|p| &mut p.car_to_iphone_proxy),
+            self.hid.as_mut().map(|h| h.inflight_mut()),
             self.tx_current
         )
     }
@@ -248,6 +253,10 @@ impl CarManager {
                 warn!("FIFO on_peer_change_modes_end {p:?}");
                 self.modes.on_peer_change_modes_end(&p);
             }
+        }
+
+        if let Some(hid) = self.hid.as_mut() {
+            hid.reconcile();
         }
 
         if let Some(op) = self.proxy_rx.take() {
@@ -440,6 +449,8 @@ impl CarManager {
             car_to_iphone_proxy: Default::default(),
             iphone: handle.clone(),
         });
+        self.hid
+            .replace(HidForwarder::new(handle.clone(), &self.car_state.info_cached().hid_devices));
         self.iphone_features.clear();
         self.overlay.set_iphone_peer(Some(handle.clone()));
     }
@@ -455,6 +466,7 @@ impl CarManager {
 
     pub fn on_peer_disconnect(&mut self) {
         debug!("iPhone gone?");
+        self.hid.take();
         if let Some(peer) = self.iphone_peer.take() {
             // If iPhone happened to disconnect while we were proxying commands
             // treat this as a hard sanity error
@@ -609,10 +621,17 @@ impl CarManager {
             let encoded = decoded.and_then(|t| phone.media_clock().encode_remote(t).map(|t| t.0));
             hid.timestamp = encoded;
 
-            if !self.overlay.on_hid_interact() {
-                cmd.respond_ok();
-                return;
+            // Some cars won't queue more than one HID command at a time, and waiting for iPhone's response
+            // generates too much latency.
+            let report = hid.clone();
+            cmd.respond_ok();
+
+            if self.overlay.on_hid_interact()
+                && let Some(forwarder) = self.hid.as_mut()
+            {
+                forwarder.push(report);
             }
+            return;
         }
 
         if let Command::SetNightMode(mode) = cmd.command() {
@@ -627,7 +646,6 @@ impl CarManager {
         enum ProxyType {
             None,
             Proxy,
-            ProxyFastAck,
         }
 
         pub fn proxy_type(cmd: &Command) -> ProxyType {
@@ -639,9 +657,6 @@ impl CarManager {
                 | CommandType::SetNightMode
                 | CommandType::SetLimitedUI
                 | CommandType::ChangeMapZoomLevel => ProxyType::Proxy,
-                // Some cars won't queue more than one HID command at a time, and waiting for iPhone's response
-                // generates too much latency.
-                CommandType::HidSendReport => ProxyType::ProxyFastAck,
                 _ => ProxyType::None,
             }
         }
@@ -653,10 +668,9 @@ impl CarManager {
                 info!("Ignored car command type {cmd_type}");
                 cmd.respond_ok();
             }
-            ProxyType::Proxy | ProxyType::ProxyFastAck => {
-                let fast_ack = proxy == ProxyType::ProxyFastAck;
-                if fast_ack {
-                    cmd.respond_ok();
+            ProxyType::Proxy => {
+                if let Some(hid) = self.hid.as_mut() {
+                    hid.flush();
                 }
 
                 let command = cmd.command().clone();
