@@ -9,7 +9,7 @@ use catplay_mfi::MfiDevice;
 use catplay_plist::CachingSerializer;
 use catplay_tokio::{TcpHelper, UdpHelper};
 use catplay_util::{AsyncShutdown, EventReconciler, EventSink, EventSleeper, futures_xordered::FuturesUnordered, mpsc, spawn_fork};
-use futures::future::BoxFuture;
+use futures::{FutureExt, future::BoxFuture};
 use log::{debug, error, info, trace, warn};
 use macaddr::MacAddr6;
 use std::{
@@ -37,7 +37,7 @@ use crate::{
     },
     pairing::PairingHelperRx,
     rtp::RtpReceiver,
-    rtsp_frame::{HttpHeader, HttpStatus, RtspError, RtspMethod::*, RtspQueue, RtspRequest, RtspResponse, RtspResult},
+    rtsp_frame::{HttpHeader, HttpStatus, RtspError, RtspFuture, RtspMethod::*, RtspQueue, RtspRequest, RtspResponse, RtspResult},
     rtsp_session::{RtspReceiverCallback, RtspReceiverEvent, RtspReceiverEventResult},
     screen::rx::ScreenReceiverSession,
 };
@@ -599,12 +599,28 @@ impl AirPlayReceiver {
             && let Some(packet) = drain.take()
         {
             debug!("Forwarding iAP2 packet");
-            let fut = handle.send_command(Command::IApSendMessage(CommandIApSendMessage {
+            let response = handle.send_command(Command::IApSendMessage(CommandIApSendMessage {
                 data: packet.into_inner().into(),
             }))?;
+            self.watch_iap2_response(response);
         }
 
         Ok(())
+    }
+
+    fn watch_iap2_response(&self, response: RtspFuture) {
+        self.event_loop.push(
+            async move {
+                match response.await {
+                    Ok(response) if response.status != HttpStatus::Ok => {
+                        warn!("iPhone rejected iAP2 packet with status {}", response.status);
+                    }
+                    Err(err) => error!("iPhone did not respond to iAP2 packet: {err}"),
+                    Ok(_) => {}
+                }
+            }
+            .boxed(),
+        );
     }
 
     async fn setup_screen(&mut self, stream: StreamDescriptionScreen) -> RtspResult<StreamDescriptionResponse> {
@@ -662,7 +678,9 @@ impl AirPlayReceiver {
             media_clock.boxed(),
         );
 
-        let (helper, local) = spawn_fork("screen_rx", move || TcpHelper::accept_timeout(bind_ip, Self::TCP_REVERSE_CONN_TIMEOUT, recv))?;
+        let (helper, local) = spawn_fork("screen_rx", move || {
+            TcpHelper::accept_timeout(bind_ip, Self::TCP_REVERSE_CONN_TIMEOUT, recv)
+        })?;
         match stream_type {
             StreamType::AltScreen => self.streams.alt_screen.replace(helper),
             _ => self.streams.screen.replace(helper),
@@ -1010,5 +1028,42 @@ impl AirPlayReceiver {
     fn is_idle(&self) -> bool {
         let s = &self.streams;
         s.main_audio.is_none() && s.alt_audio.is_none() && s.screen.is_none() && s.alt_screen.is_none()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rtsp_frame::RtspMethod;
+    use catplay_hap::HomekitStorageFile;
+
+    struct Sink;
+
+    impl AsyncShutdown for Sink {}
+    impl EventSleeper for Sink {}
+    impl EventReconciler for Sink {
+        type Error = RtspError;
+    }
+    impl crate::carplay_rx::AirPlayReceiverSink for Sink {}
+
+    #[tokio::test]
+    async fn iap2_response_is_awaited() {
+        let mut receiver = AirPlayReceiver::new(
+            "test",
+            MacAddr6::default(),
+            HomekitStorageFile::memory(),
+            None,
+            AirPlayServerShared::new(),
+            Box::new(Sink),
+            AirPlayReceiverProfile::CarPlay,
+        );
+        let (queue, drain) = RtspQueue::fifo();
+        receiver.watch_iap2_response(queue.request_timeout(RtspRequest::new(RtspMethod::Post, "/command"), Duration::from_secs(10)));
+        assert_eq!(queue.size(), 1, "the response must still be expected");
+
+        drain.feed(RtspResponse::new(None, HttpStatus::BadRequest));
+        receiver.event_loop.sleep().await;
+        assert!(receiver.event_loop.take().is_some());
+        assert_eq!(queue.size(), 0);
     }
 }
