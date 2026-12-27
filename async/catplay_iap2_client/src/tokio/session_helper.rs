@@ -20,6 +20,8 @@ impl ClientSessionHelper {
         packet: &dyn AsCsmPacket,
         client: CsmClientHandleRef,
     ) -> CsmSessionResult<bool> {
+        use catplay_util::spawn_blocking;
+
         const MOCK_MFI: bool = true;
 
         if RequestAuthenticationCertificate::cast(packet).is_some() {
@@ -35,7 +37,9 @@ impl ClientSessionHelper {
                 }
                 Some(mfi) => {
                     debug!("Reading MFI cert");
-                    let cert = mfi.read_certificate()?;
+                    let cert = spawn_blocking(move || mfi.read_certificate())
+                        .await
+                        .unwrap()?;
                     debug!("Responding to RequestAuthenticationCertificate");
 
                     client.send(&AuthenticationCertificate {
@@ -47,8 +51,6 @@ impl ClientSessionHelper {
         }
 
         if let Some(racr) = RequestAuthenticationChallengeResponse::cast(packet) {
-            use catplay_util::spawn_blocking;
-
             if mfi.is_none() && MOCK_MFI {
                 client.send(&AuthenticationResponse {
                     authentication_response: [42u8; 512].into(),

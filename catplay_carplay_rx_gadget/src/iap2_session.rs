@@ -1,9 +1,17 @@
-use std::{fmt, time::Instant};
+use std::{
+    fmt,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Instant,
+};
 
 use async_trait::async_trait;
 use catplay_iap2_client::{CsmClientHandleRef, CsmFileTransferEvent, CsmSession, CsmSessionResult, tokio::ClientSessionHelper};
 use catplay_mfi::MfiDeficeRef;
-use catplay_util::mpsc;
+use catplay_util::{AbortOnDropHandle, mpsc, spawn};
+use futures::StreamExt;
 use log::{debug, info, warn};
 use macaddr::MacAddr6;
 
@@ -26,10 +34,21 @@ pub struct CarPlayServerSession {
     now_playing_next_cover_art: Option<u8>,
     cover_art_transfer_start: Option<Instant>,
 
-    gps_sub: bool,
+    authenticated: bool,
+    identified: bool,
+    subscriptions: Arc<Subscriptions>,
 
-    events_rx: mpsc::UnboundedReceiver<CarPlayServerSessionEventRx>,
+    /// Taken by `events_task` once the session starts
+    events_rx: Option<mpsc::UnboundedReceiver<CarPlayServerSessionEventRx>>,
+    events_task: Option<AbortOnDropHandle<()>>,
     events_tx: mpsc::UnboundedSender<CarPlayServerSessionEventTx>,
+}
+
+/// What may be sent to the iPhone right now.
+#[derive(Default)]
+struct Subscriptions {
+    gps: AtomicBool,
+    now_playing: AtomicBool,
 }
 
 #[derive(Debug, Clone)]
@@ -56,6 +75,12 @@ pub struct CarPlaySessionIdentity {
     pub is_usb_transport: bool,
 
     pub has_gps: bool,
+    /// Which location data there is, if `has_gps` is set. GPGGA, GPRMC and PASCD sentences by default.
+    pub location: Option<LocationInformationComponent>,
+    /// Whether [GPRMCDataStatusValuesNotification] is wanted from the iPhone.
+    pub wants_gprmc_status: bool,
+    /// Whether [GPRMCDataStatusValuesNotification] will be sent to the iPhone.
+    pub sends_gprmc_status: bool,
 
     /// Whether NowPlaying should be subscribed; useless for a temporary Bluetooth connection during CarPlay pairing.
     pub wants_now_playing: bool,
@@ -79,6 +104,9 @@ impl Default for CarPlaySessionIdentity {
             wifi_channel: None,
             is_usb_transport: false,
             has_gps: false,
+            location: None,
+            wants_gprmc_status: false,
+            sends_gprmc_status: false,
             wants_now_playing: false,
         }
     }
@@ -90,7 +118,13 @@ pub enum CarPlayServerSessionEventTx {
     StartLocationInformation(StartLocationInformation),
     /// iPhone no longer needs regular GPS updates.
     StopLocationInformat(StopLocationInformation),
+    /// iPhone tells which GPRMC data status values it understands.
+    GprmcStatus(GPRMCDataStatusValuesNotification),
 
+    /// What has changed about NowPlaying, as sent by the iPhone. [Self::NowPlayingMerged] follows.
+    ///
+    /// Unlike there, an elapsed time in here is always current.
+    NowPlayingChanged(NowPlayingUpdate),
     /// Current status of NowPlaying; deltas are already automatically merged for convenience.
     NowPlayingMerged(NowPlayingUpdate),
     /// Transfer of new cover art was started.
@@ -111,6 +145,8 @@ pub enum CarPlayServerSessionEventRx {
     FeedGpsGprmc(GPRMCDataStatusValuesNotification),
     /// Feed GPS NMEA data.
     FeedGpsNmea(LocationInformation),
+    /// Seek or jump within the queue.
+    SetNowPlaying(SetNowPlayingInformation),
 }
 
 #[derive(Default, Eq, PartialEq)]
@@ -158,47 +194,46 @@ impl CarPlayServerSession {
         let _ = self.events_tx.unbounded_send(event);
     }
 
-    pub fn on_event(&mut self, ev: CarPlayServerSessionEventRx, _handle: CsmClientHandleRef) {
-        match ev {
-            CarPlayServerSessionEventRx::FeedGpsGprmc(packet) => {
-                if self.gps_sub {
-                    _handle.send(&packet);
-                } else {
-                    warn!("Ignoring GPRMC because GPS sub is inactive");
-                }
+    fn on_event(ev: CarPlayServerSessionEventRx, subscriptions: &Subscriptions, handle: &CsmClientHandleRef) {
+        let gps = subscriptions.gps.load(Ordering::Relaxed);
+        let now_playing = subscriptions.now_playing.load(Ordering::Relaxed);
+        let sent = match ev {
+            CarPlayServerSessionEventRx::FeedGpsGprmc(packet) if gps => handle.send(&packet),
+            CarPlayServerSessionEventRx::FeedGpsNmea(packet) if gps => handle.send(&packet),
+            CarPlayServerSessionEventRx::SetNowPlaying(packet) if now_playing => handle.send(&packet),
+            CarPlayServerSessionEventRx::FeedGpsGprmc(_) | CarPlayServerSessionEventRx::FeedGpsNmea(_) => {
+                debug!("Ignoring location because GPS sub is inactive");
+                return;
             }
-            CarPlayServerSessionEventRx::FeedGpsNmea(packet) => {
-                if self.gps_sub {
-                    _handle.send(&packet);
-                } else {
-                    warn!("Ignoring NMEA because GPS sub is inactive");
-                }
+            CarPlayServerSessionEventRx::SetNowPlaying(_) => {
+                debug!("Ignoring SetNowPlaying because NowPlaying sub is inactive");
+                return;
             }
+        };
+        if let Err(err) = sent {
+            warn!("Failed to forward to iPhone: {err}");
         }
     }
 
     pub fn on_now_playing(&mut self, np: NowPlayingUpdate) {
-        if self.now_playing.is_none() {
-            self.now_playing.replace(np);
-        } else {
-            if let Some(Some(artwork_file_transfer_id)) = np
-                .media_item_attributes
-                .as_ref()
-                .map(|m| m.media_item_artwork_file_transfer_identifier)
-                && Some(artwork_file_transfer_id) != self.now_playing_next_cover_art
-            {
-                info!("Cover art invalidated; waiting for transfer ID {artwork_file_transfer_id}");
-                self.publish(CarPlayServerSessionEventTx::CoverArtInvalidated);
+        if let Some(Some(artwork_file_transfer_id)) = np
+            .media_item_attributes
+            .as_ref()
+            .map(|m| m.media_item_artwork_file_transfer_identifier)
+            && Some(artwork_file_transfer_id) != self.now_playing_next_cover_art
+        {
+            info!("Cover art invalidated; waiting for transfer ID {artwork_file_transfer_id}");
+            self.publish(CarPlayServerSessionEventTx::CoverArtInvalidated);
 
-                self.now_playing_next_cover_art
-                    .replace(artwork_file_transfer_id);
-                self.cover_art_transfer_start.replace(Instant::now());
-            }
-
-            let latest = self.now_playing.as_mut().unwrap();
-            latest.deep_merge(np);
-            debug!("Now playing: {latest:?}");
+            self.now_playing_next_cover_art
+                .replace(artwork_file_transfer_id);
+            self.cover_art_transfer_start.replace(Instant::now());
         }
+
+        self.publish(CarPlayServerSessionEventTx::NowPlayingChanged(np.clone()));
+        let latest = self.now_playing.get_or_insert_default();
+        latest.deep_merge(np);
+        debug!("Now playing: {latest:?}");
 
         if let Some(now_playing) = &self.now_playing {
             let summary = NowPlayingSummary::from_update(now_playing);
@@ -233,9 +268,12 @@ impl CarPlayServerSession {
                 now_playing_summary: NowPlayingSummary::default(),
                 now_playing_next_cover_art: None,
                 cover_art_transfer_start: None,
-                events_rx: events_rx0,
+                events_rx: Some(events_rx0),
+                events_task: None,
                 events_tx: events_tx1,
-                gps_sub: false,
+                authenticated: false,
+                identified: false,
+                subscriptions: Default::default(),
             },
             events_tx0,
             events_rx1,
@@ -283,6 +321,10 @@ impl CarPlayServerSession {
             ),
             /* Illegal if GPS is not declared */
             (identity.has_gps, &[LocationInformation::PACKET_ID][..]),
+            (
+                identity.has_gps && identity.sends_gprmc_status,
+                &[GPRMCDataStatusValuesNotification::PACKET_ID][..],
+            ),
             /* Illegal if live transport is not USB */
             (
                 identity.is_usb_transport,
@@ -314,6 +356,10 @@ impl CarPlayServerSession {
             (
                 identity.has_gps,
                 &[StartLocationInformation::PACKET_ID, StopLocationInformation::PACKET_ID][..],
+            ),
+            (
+                identity.has_gps && identity.wants_gprmc_status,
+                &[GPRMCDataStatusValuesNotification::PACKET_ID][..],
             ),
             /* Illegal if EA session is not declared */
             (
@@ -348,13 +394,15 @@ impl CarPlayServerSession {
             id.location_information_component = Some(LocationInformationComponent {
                 identifier: 4001,
                 name: "LOC_USE".into(),
-                global_positioning_system_fix_data: CsmFlag::Yes,
-                recommended_minimum_specific_gps_transit_data: CsmFlag::Yes,
-                gps_satellites_in_view: CsmFlag::No,
-                vehicle_speed_data: CsmFlag::Yes,
-                vehicle_gyro_data: CsmFlag::No,
-                vehicle_accelerometer_data: CsmFlag::No,
-                vehicle_heading_data: CsmFlag::No,
+                ..identity
+                    .location
+                    .clone()
+                    .unwrap_or(LocationInformationComponent {
+                        global_positioning_system_fix_data: CsmFlag::Yes,
+                        recommended_minimum_specific_gps_transit_data: CsmFlag::Yes,
+                        vehicle_speed_data: CsmFlag::Yes,
+                        ..Default::default()
+                    })
             });
         }
 
@@ -411,7 +459,15 @@ impl CarPlayServerSession {
 
 #[async_trait]
 impl CsmSession for CarPlayServerSession {
-    async fn start(&mut self, _handle: CsmClientHandleRef) -> CsmSessionResult<()> {
+    async fn start(&mut self, handle: CsmClientHandleRef) -> CsmSessionResult<()> {
+        if let Some(mut events) = self.events_rx.take() {
+            let subscriptions = self.subscriptions.clone();
+            self.events_task = Some(spawn(async move {
+                while let Some(ev) = events.next().await {
+                    Self::on_event(ev, &subscriptions, &handle);
+                }
+            }));
+        }
         Ok(())
     }
 
@@ -451,16 +507,23 @@ impl CsmSession for CarPlayServerSession {
         }
 
         if let Some(start_location) = packet.cast::<StartLocationInformation>() {
-            self.gps_sub = true;
+            self.subscriptions.gps.store(true, Ordering::Relaxed);
             self.publish(CarPlayServerSessionEventTx::StartLocationInformation(start_location.clone()));
         }
 
         if let Some(stop_location) = packet.cast::<StopLocationInformation>() {
-            self.gps_sub = false;
+            self.subscriptions.gps.store(false, Ordering::Relaxed);
             self.publish(CarPlayServerSessionEventTx::StopLocationInformat(stop_location.clone()));
         }
 
-        if packet.cast::<AuthenticationSucceeded>().is_some() {
+        if let Some(status) = packet.cast::<GPRMCDataStatusValuesNotification>() {
+            self.publish(CarPlayServerSessionEventTx::GprmcStatus(status.clone()));
+        }
+
+        self.authenticated |= packet.cast::<AuthenticationSucceeded>().is_some();
+        self.identified |= packet.cast::<IdentificationAccepted>().is_some();
+        // iPhones do these two in either order
+        if self.authenticated && self.identified && !self.subscriptions.now_playing.load(Ordering::Relaxed) {
             // _handle.send(&StartPowerUpdates {
             //     maximum_current_drawn_from_accessory: CsmFlag::Yes,
             //     device_battery_will_charge_if_power_is_present: CsmFlag::Yes,
@@ -472,6 +535,9 @@ impl CsmSession for CarPlayServerSession {
             // })?;
 
             if self.identity.wants_now_playing {
+                self.subscriptions
+                    .now_playing
+                    .store(true, Ordering::Relaxed);
                 _handle.send(&StartNowPlayingUpdates::all())?;
             }
         }
