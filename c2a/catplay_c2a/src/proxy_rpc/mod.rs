@@ -4,6 +4,8 @@ mod car_manager;
 mod car_to_iphone_command_task;
 mod hid_forwarder;
 mod hid_touch_layout;
+#[cfg(test)]
+mod loopback_sim;
 mod modes_arbiter;
 mod overlay_default;
 mod overlay_manager;

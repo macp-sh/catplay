@@ -1,0 +1,812 @@
+//! Headless loopback: a simulated car and a simulated iPhone on 127.0.0.1 with the real proxy between them.
+//!
+//! The benchmarks are ignored by default:
+//! cargo test --release -p catplay_c2a --lib -- --ignored --nocapture --test-threads=1 bench_
+
+use std::{
+    alloc::{GlobalAlloc, Layout, System},
+    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use async_trait::async_trait;
+use bytes::BytesMut;
+use catplay_carplay::{
+    audio::{
+        AudioPlayer, AudioPlayerEvent, AudioRecorder, AudioRecorderControl, AudioRecorderEvent, AudioStreamBasicDescription, RingBuffer,
+    },
+    carplay_rx::{
+        AirPlayReceiverHandleRef, AirPlayReceiverProfile, AirPlayReceiverSink,
+        sink::{AirPlayReceiver, AirPlayReceiverHandleImpl, AirPlayServerShared},
+    },
+    carplay_tx::{AirPlayTransmitter, AirPlayTransmitterBootstrap, AirPlayTransmitterProxy, AirPlayTransmitterProxyRef, TeardownGuard},
+    cipher::AirPlayStreamEncryption,
+    clock::{MediaClockSession, TimingClient},
+    modes::{ChangeModes, InitialPermanentEntity, Resource, ResourceID},
+    msg::{AudioFormat, AudioType, Command, CommandHidSendReport, Display, HidDevice, InfoMessageResponse, StreamDescriptionAudio, StreamType},
+    rtp::{RtpReceiver, play::RtpSession, record::RtpSessionTx},
+    rtsp_frame::RtspResult,
+    rtsp_session::RtspReceiver,
+    screen::{
+        ScreenFrame, ScreenFrameCodec, ScreenFrameHeader, ScreenOpCode,
+        rx::{ScreenReceiverSession, ScreenReceiverSink, ScreenReceiverSinkBox},
+        tx::{ScreenTransmitProxy, ScreenTransmitSession, ScreenTransmitSink},
+    },
+    video::{AvccConfig, AvccConfigExtended, EncodedVideoFrame},
+};
+use catplay_hap::HomekitStorageFile;
+use catplay_hid::TouchScreenSingleReport;
+use catplay_tokio::{TcpHelper, TcpSession, TcpSink, UdpSession, UdpSocketPeer};
+use catplay_util::{AbortOnDropHandle, AsyncShutdown, EventReconciler, EventSleeper, mpsc, spawn, spawn_fork};
+use macaddr::MacAddr6;
+use tokio::sync::oneshot;
+
+use super::{CarManager, CarPlayRxSession, OverlayManager, ScreenProxy, TxAdapter};
+use crate::proxy::pcm_proxy::PcmProxyPlayer;
+
+struct CountingAllocator;
+
+static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
+
+unsafe impl GlobalAlloc for CountingAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        unsafe { System.alloc(layout) }
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(ptr, layout) }
+    }
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        unsafe { System.realloc(ptr, layout, size) }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: CountingAllocator = CountingAllocator;
+
+fn allocations() -> usize {
+    ALLOCATIONS.load(Ordering::Relaxed)
+}
+
+fn cpu_time() -> Duration {
+    let mut ts: libc::timespec = unsafe { std::mem::zeroed() };
+    unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut ts) };
+    Duration::new(ts.tv_sec as _, ts.tv_nsec as _)
+}
+
+fn percentiles(name: &str, mut samples: Vec<Duration>) {
+    samples.sort();
+    let at = |p: usize| samples[(samples.len() - 1) * p / 100];
+    println!(
+        "{name}: n={} p50={:?} p95={:?} p99={:?} max={:?}",
+        samples.len(),
+        at(50),
+        at(95),
+        at(99),
+        samples[samples.len() - 1]
+    );
+}
+
+const WIDTH: u32 = 1280;
+const HEIGHT: u32 = 720;
+const TOUCH_UUID: &str = "sim-touch";
+
+const AUD: &[u8] = &[0x09, 0x10];
+const SPS: &[u8] = &[0x67, 0x64, 0x00, 0x1f, 0xac, 0x2b, 0x40, 0x28, 0x02, 0xdd];
+const PPS: &[u8] = &[0x68, 0xee, 0x3c, 0xb0];
+
+pub(super) fn config() -> AvccConfigExtended {
+    let mut sps_pps = Vec::new();
+    for nal in [SPS, PPS] {
+        sps_pps.extend_from_slice(&[0, 0, 0, 1]);
+        sps_pps.extend_from_slice(nal);
+    }
+    AvccConfigExtended {
+        hevc: false,
+        avcc: AvccConfig { nal_size_len: 4, sps_pps },
+        video_latency: Duration::from_millis(75),
+        width: WIDTH,
+        height: HEIGHT,
+        respect_timestamps: true,
+        view_area: [[0; 8]; 2],
+    }
+}
+
+fn slice(header: u8, len: usize) -> Vec<u8> {
+    // Never contains a start code, like a real slice after emulation prevention.
+    std::iter::once(header)
+        .chain((1..len).map(|i| (i * 31 % 251) as u8 | 1))
+        .collect()
+}
+
+fn avcc(nals: &[&[u8]]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for nal in nals {
+        out.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+        out.extend_from_slice(nal);
+    }
+    out
+}
+
+/// 60 fps screen content: a multi-NAL keyframe every 50 frames and P-frames of varying size between them.
+fn payload(index: usize) -> Vec<u8> {
+    if index % 50 == 0 {
+        avcc(&[AUD, SPS, PPS, &slice(0x65, 40 * 1024)])
+    } else {
+        avcc(&[AUD, &slice(0x41, 2 * 1024 + index * 977 % (10 * 1024))])
+    }
+}
+
+/// Lays the frame out as the decoder of the receiver does: header, body and tag next to each other in one buffer.
+fn screen_frame(payload: &[u8]) -> ScreenFrame {
+    let mut backing = BytesMut::zeroed(ScreenFrameHeader::size() + payload.len() + 16);
+    let header_buf = backing.split_to(ScreenFrameHeader::size());
+    let mut data = backing.split_to(payload.len());
+    data.copy_from_slice(payload);
+    let header = ScreenFrameHeader {
+        opcode: ScreenOpCode::VideoFrame,
+        body_size: payload.len() as _,
+        ..Default::default()
+    };
+    ScreenFrame::with_buffers_chacha(header, data, header_buf, backing)
+}
+
+/// What an iPhone's encoder hands to the transmitter.
+pub(super) fn encoded_frame(index: usize) -> EncodedVideoFrame {
+    let clock = MediaClockSession::new();
+    let mut frame = screen_frame(&payload(index))
+        .video_decode(&config(), &clock)
+        .unwrap()
+        .unwrap();
+    frame.is_keyframe = Some(index % 50 == 0);
+    frame
+}
+
+/// Takes frames right before encryption.
+#[derive(Default, Clone)]
+struct CaptureSink {
+    frames: Arc<Mutex<Vec<ScreenFrame>>>,
+    count: Arc<AtomicUsize>,
+}
+
+impl TcpSink<ScreenTransmitSession> for CaptureSink {
+    fn codec_mut(&mut self) -> &mut ScreenFrameCodec {
+        unimplemented!()
+    }
+    fn is_writable(&self) -> bool {
+        true
+    }
+    fn write(&mut self, _item: ScreenFrame) -> RtspResult<()> {
+        Ok(())
+    }
+    fn write_composite(&mut self, item: ScreenFrame) -> RtspResult<()> {
+        self.frames.lock().unwrap().push(item);
+        self.count.fetch_add(1, Ordering::Release);
+        Ok(())
+    }
+}
+
+struct NullSink;
+
+impl TcpSink<ScreenReceiverSession> for NullSink {
+    fn codec_mut(&mut self) -> &mut ScreenFrameCodec {
+        unimplemented!()
+    }
+    fn is_writable(&self) -> bool {
+        true
+    }
+    fn write(&mut self, _item: ScreenFrame) -> RtspResult<()> {
+        Ok(())
+    }
+    fn write_composite(&mut self, _item: ScreenFrame) -> RtspResult<()> {
+        Ok(())
+    }
+}
+
+fn detached_handle() -> AirPlayReceiverHandleRef {
+    Arc::new(AirPlayReceiverHandleImpl::new(
+        None,
+        TimingClient::new().1,
+        mpsc::unbounded().0,
+        "sim",
+        true,
+        mpsc::channel(1).0,
+    ))
+}
+
+fn screen_transmit() -> (ScreenTransmitSession, ScreenTransmitProxy) {
+    ScreenTransmitSession::new(
+        AirPlayStreamEncryption::None,
+        1,
+        Box::new(MediaClockSession::new()),
+        ScreenTransmitSession::DEFAULT_MAX_PENDING_FRAMES,
+        ScreenTransmitSession::DEFAULT_KEEP_ALIVE,
+        false,
+        Duration::from_millis(25),
+    )
+}
+
+/// iPhone screen session -> ScreenProxy -> OverlayManager -> ScreenTransmitProxy -> car screen session, without sockets or crypto.
+struct Pipeline {
+    rx: ScreenReceiverSession,
+    captured: CaptureSink,
+    _tasks: [AbortOnDropHandle<()>; 2],
+}
+
+impl Pipeline {
+    async fn new() -> Self {
+        let handle = detached_handle();
+        let (proxy, channel) = ScreenProxy::new(handle.clone());
+        let (mut session, car_screen) = screen_transmit();
+
+        let mut overlay = OverlayManager::new(WIDTH, HEIGHT, 60, 160.0, None);
+        overlay.set_iphone_peer(Some(handle));
+        overlay.set_iphone_peer_screen(Some(channel));
+        overlay.set_car_peer(TeardownGuard::noop(car_screen));
+
+        let captured = CaptureSink::default();
+        captured.frames.lock().unwrap().reserve(4096);
+        let mut sink = captured.clone();
+        let tasks = [
+            spawn(async move {
+                loop {
+                    overlay.reconcile().await;
+                    overlay.sleep().await;
+                }
+            }),
+            spawn(async move {
+                loop {
+                    session.reconcile(&mut sink).await.unwrap();
+                    session.sleep().await;
+                }
+            }),
+        ];
+
+        let mut rx = ScreenReceiverSession::new(
+            AirPlayStreamEncryption::None,
+            1,
+            Duration::from_millis(75),
+            Box::new(proxy),
+            Box::new(MediaClockSession::new()),
+        );
+        rx.on_msg(&mut NullSink, ScreenFrame::config(&config()))
+            .await
+            .unwrap();
+
+        // A bare IDR opens the stream even where a keyframe behind an AUD is not recognised.
+        let mut pipeline = Self {
+            rx,
+            captured,
+            _tasks: tasks,
+        };
+        pipeline
+            .push(screen_frame(&avcc(&[&slice(0x65, 1024)])))
+            .await;
+        pipeline.wait_captured(1).await;
+        pipeline
+    }
+
+    async fn push(&mut self, frame: ScreenFrame) {
+        self.rx.on_msg(&mut NullSink, frame).await.unwrap();
+    }
+
+    async fn wait_captured(&self, count: usize) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while self.captured.count.load(Ordering::Acquire) < count {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("frames were lost");
+    }
+}
+
+#[tokio::test]
+async fn pipeline_forwards_every_frame_unchanged() {
+    let mut pipeline = Pipeline::new().await;
+    for i in 0..120 {
+        pipeline.push(screen_frame(&payload(i))).await;
+    }
+    pipeline.wait_captured(121).await;
+
+    let frames = pipeline.captured.frames.lock().unwrap();
+    for i in 0..120 {
+        assert_eq!(frames[i + 1].data, payload(i), "frame {i}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "benchmark"]
+async fn bench_video_pipeline() {
+    const FRAMES: usize = 1000;
+    const ROUNDS: usize = 9;
+
+    let bytes: usize = (0..FRAMES).map(|i| payload(i).len()).sum();
+    println!("video: {FRAMES} frames, {} KiB, median of {ROUNDS} rounds", bytes / 1024);
+
+    let mut rounds = Vec::new();
+    for _ in 0..ROUNDS {
+        let mut pipeline = Pipeline::new().await;
+        let frames: Vec<_> = (0..FRAMES).map(|i| screen_frame(&payload(i))).collect();
+        let (allocs, cpu, start) = (allocations(), cpu_time(), Instant::now());
+        for frame in frames {
+            pipeline.push(frame).await;
+        }
+        pipeline.wait_captured(FRAMES + 1).await;
+        rounds.push((start.elapsed(), cpu_time() - cpu, allocations() - allocs));
+    }
+    rounds.sort();
+    let (wall, cpu, allocs) = rounds[ROUNDS / 2];
+    println!(
+        "video throughput: total={:.3}ms per_frame={:.3}us cpu_per_frame={:.3}us allocs_per_frame={:.2}",
+        wall.as_secs_f64() * 1e3,
+        wall.as_secs_f64() * 1e6 / FRAMES as f64,
+        cpu.as_secs_f64() * 1e6 / FRAMES as f64,
+        allocs as f64 / FRAMES as f64
+    );
+
+    let mut pipeline = Pipeline::new().await;
+    let mut latency = Vec::with_capacity(FRAMES);
+    for i in 0..FRAMES {
+        let frame = screen_frame(&payload(i));
+        let start = Instant::now();
+        pipeline.push(frame).await;
+        pipeline.wait_captured(i + 2).await;
+        latency.push(start.elapsed());
+    }
+    percentiles("video latency (one frame at a time)", latency);
+}
+
+const AUDIO_FORMAT: AudioFormat = AudioFormat::PCM_48000_STEREO;
+const PACKET_FRAMES: usize = 352;
+const PACKET_SAMPLES: usize = PACKET_FRAMES * 2;
+
+fn pcm() -> AudioStreamBasicDescription {
+    AudioStreamBasicDescription::try_from(AUDIO_FORMAT).unwrap()
+}
+
+#[tokio::test]
+#[ignore = "benchmark"]
+async fn bench_audio_pcm_proxy() {
+    const PACKETS: usize = 200_000;
+    let (mut player, mut recorder) = PcmProxyPlayer::pair();
+    let (mut input, source) = RingBuffer::<i16>::spsc(48_000);
+    let (destination, mut output) = RingBuffer::<i16>::spsc(PACKET_SAMPLES * 50);
+    player.init(source, pcm()).unwrap();
+    recorder
+        .init(destination, pcm(), AudioRecorderControl::default())
+        .unwrap();
+    recorder.on_event(AudioRecorderEvent::Start);
+    player.on_event(AudioPlayerEvent::Start);
+
+    let samples = vec![7i16; PACKET_SAMPLES];
+    let mut out = vec![0i16; PACKET_SAMPLES];
+    let mut yields = 0usize;
+    let (allocs, start) = (allocations(), Instant::now());
+    for _ in 0..PACKETS {
+        input.write(&samples);
+        player.on_event(AudioPlayerEvent::AddedDataToRing);
+        while output.stat().readable < PACKET_SAMPLES {
+            yields += 1;
+            tokio::task::yield_now().await;
+        }
+        output.read(&mut out).unwrap();
+        recorder.on_event(AudioRecorderEvent::DrainedDataFromRing);
+    }
+    let elapsed = start.elapsed();
+    assert_eq!(out, samples);
+    println!(
+        "audio pcm proxy: packets={PACKETS} total={:.3}ms per_packet={:.3}us allocs_per_packet={:.2} task_switches_per_packet={:.2}",
+        elapsed.as_secs_f64() * 1e3,
+        elapsed.as_secs_f64() * 1e6 / PACKETS as f64,
+        (allocations() - allocs) as f64 / PACKETS as f64,
+        yields as f64 / PACKETS as f64
+    );
+}
+
+/// Records when each RTP packet leaves for the car.
+#[derive(Default)]
+struct RtpPeer(Mutex<Vec<Instant>>);
+
+impl<S: UdpSession> UdpSocketPeer<S> for RtpPeer {
+    fn send(&self, _data: &[u8]) -> Result<(), S::Error> {
+        Ok(())
+    }
+    fn send_multiple(&self, data: &[&[u8]]) -> Result<usize, S::Error> {
+        let now = Instant::now();
+        self.0
+            .lock()
+            .unwrap()
+            .extend(std::iter::repeat_n(now, data.len()));
+        Ok(data.len())
+    }
+}
+
+/// Real-time audio through RtpSession -> PcmProxy -> RtpSessionTx.
+#[tokio::test]
+#[ignore = "benchmark"]
+async fn bench_audio_rtp() {
+    const PACKETS: usize = 600;
+    let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
+    let desc = StreamDescriptionAudio::new(
+        0,
+        Duration::from_millis(32),
+        StreamType::MainAudio,
+        AUDIO_FORMAT,
+        AudioType::Media,
+        None,
+        None,
+        false,
+        false,
+        true,
+    );
+    let (player, recorder) = PcmProxyPlayer::pair();
+    let mut tx = RtpSessionTx::new(
+        AirPlayStreamEncryption::None,
+        0,
+        StreamType::MainAudio,
+        32,
+        RtpReceiver::init_codec_record(&desc).unwrap(),
+        Box::new(recorder),
+        false,
+    )
+    .unwrap();
+    let mut rx = RtpSession::new(
+        AirPlayStreamEncryption::None,
+        0,
+        Duration::from_millis(32),
+        RtpReceiver::init_codec(&desc).unwrap(),
+        Box::new(player),
+        true,
+    )
+    .unwrap();
+
+    let peer = Arc::new(RtpPeer::default());
+    peer.0.lock().unwrap().reserve(PACKETS * 2);
+    let tx_peer = peer.clone();
+    let _task = spawn(async move {
+        tx.on_connect(addr, tx_peer.as_ref()).unwrap();
+        loop {
+            tx.reconcile(Some(tx_peer.as_ref())).unwrap();
+            tx.sleep().await;
+        }
+    });
+
+    let mut packets: Vec<Vec<u8>> = (0..PACKETS)
+        .map(|i| {
+            let mut packet = vec![0x80, 0x60];
+            packet.extend_from_slice(&(i as u16).to_be_bytes());
+            packet.extend_from_slice(&((i * PACKET_FRAMES) as u32).to_be_bytes());
+            packet.extend_from_slice(&[0; 4]);
+            packet.resize(12 + PACKET_SAMPLES * 2, 1);
+            packet
+        })
+        .collect();
+
+    let period = Duration::from_nanos(PACKET_FRAMES as u64 * 1_000_000_000 / 48_000);
+    let mut arrivals = Vec::with_capacity(PACKETS);
+    let (allocs, cpu, start) = (allocations(), cpu_time(), Instant::now());
+    for (i, packet) in packets.iter_mut().enumerate() {
+        tokio::time::sleep_until((start + period * i as u32).into()).await;
+        arrivals.push(Instant::now());
+        rx.on_datagram(packet, addr, &RtpPeer::default()).unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let (cpu, allocs) = (cpu_time() - cpu, allocations() - allocs);
+
+    let sent = peer.0.lock().unwrap();
+    assert_eq!(sent.len(), PACKETS);
+    println!(
+        "audio rtp: packets={PACKETS} cpu_per_packet={:.3}us allocs_per_packet={:.2}",
+        cpu.as_secs_f64() * 1e6 / PACKETS as f64,
+        allocs as f64 / PACKETS as f64
+    );
+    percentiles(
+        "audio rtp latency (includes the 32 ms start delay)",
+        arrivals.iter().zip(sent.iter()).map(|(a, s)| *s - *a).collect(),
+    );
+}
+
+/// The car: shows frames, optionally slowly, and gives access to its command channel.
+#[derive(Default, Clone)]
+pub(super) struct SimCar {
+    pub handle: Arc<Mutex<Option<AirPlayReceiverHandleRef>>>,
+    pub frames: Arc<AtomicUsize>,
+    pub frame_time: Duration,
+    pub without_display: bool,
+}
+
+impl SimCar {
+    pub fn handle(&self) -> AirPlayReceiverHandleRef {
+        self.handle
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("car session not started")
+    }
+}
+
+#[async_trait]
+impl AirPlayReceiverSink for SimCar {
+    fn init(&mut self, session: AirPlayReceiverHandleRef) -> RtspResult<()> {
+        self.handle.lock().unwrap().replace(session);
+        Ok(())
+    }
+
+    /// The iPhone owns the screen from the start, so the proxy never has to negotiate for it.
+    fn init_modes(&mut self) -> ChangeModes {
+        ChangeModes {
+            app_states: vec![],
+            resources: vec![Resource::untake(ResourceID::MainScreen), Resource::untake(ResourceID::MainAudio)],
+            reason_str: "initial".into(),
+            initial_permanent_entity: vec![
+                InitialPermanentEntity::controller(ResourceID::MainScreen),
+                InitialPermanentEntity::controller(ResourceID::MainAudio),
+            ],
+        }
+    }
+
+    async fn on_info(&mut self, info: &mut InfoMessageResponse) {
+        if !self.without_display {
+            info.displays.push(Display {
+                uuid: "sim-display".into(),
+                width_pixels: WIDTH,
+                height_pixels: HEIGHT,
+                max_fps: Some(60),
+                ..Default::default()
+            });
+        }
+        info.hid_devices.push(HidDevice {
+            uuid: TOUCH_UUID.into(),
+            display_uuid: "sim-display".into(),
+            hid_descriptor: TouchScreenSingleReport::descriptor(WIDTH as _, HEIGHT as _).into(),
+            ..Default::default()
+        });
+    }
+
+    async fn open_screen(&mut self, _latency: Duration) -> RtspResult<ScreenReceiverSinkBox> {
+        Ok(Box::new(self.clone()))
+    }
+}
+
+#[async_trait]
+impl ScreenReceiverSink for SimCar {
+    async fn init(&mut self) -> RtspResult<()> {
+        Ok(())
+    }
+
+    async fn process_frame(&mut self, _frame: EncodedVideoFrame) -> RtspResult<()> {
+        if !self.frame_time.is_zero() {
+            tokio::time::sleep(self.frame_time).await;
+        }
+        self.frames.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+impl AsyncShutdown for SimCar {}
+impl EventSleeper for SimCar {}
+impl EventReconciler for SimCar {
+    type Error = catplay_carplay::rtsp_frame::RtspError;
+}
+
+type RtspHelper = TcpHelper<RtspReceiver<AirPlayReceiver>>;
+
+fn listen(sink: impl AirPlayReceiverSink) -> (RtspHelper, SocketAddr) {
+    let receiver = AirPlayReceiver::new(
+        "sim",
+        MacAddr6::default(),
+        HomekitStorageFile::memory(),
+        None,
+        AirPlayServerShared::new(),
+        Box::new(sink),
+        AirPlayReceiverProfile::CarPlay,
+    );
+    TcpHelper::accept_timeout(
+        SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+        Duration::ZERO,
+        RtspReceiver::new(receiver),
+    )
+    .unwrap()
+}
+
+async fn connect(peer_ip: SocketAddr) -> AirPlayTransmitterProxyRef {
+    AirPlayTransmitterProxy::connect(AirPlayTransmitterBootstrap {
+        homekit: HomekitStorageFile::memory(),
+        peer_ip,
+        controller_features: vec![],
+        remote_homekit_id: None,
+    })
+    .await
+    .unwrap()
+}
+
+/// The dongle's connection to a car that is listening on loopback.
+pub(super) async fn connect_car(car: SimCar) -> (RtspHelper, TeardownGuard<AirPlayTransmitterProxyRef>) {
+    let (helper, addr) = listen(car);
+    (helper, TeardownGuard::noop(connect(addr).await))
+}
+
+pub(super) struct Sim {
+    pub car: SimCar,
+    pub phone: AirPlayTransmitterProxyRef,
+    keyframe_wanted: Arc<AtomicBool>,
+    /// Resolves once the dongle's car session is over.
+    pub car_session_ended: oneshot::Receiver<()>,
+    _car: RtspHelper,
+}
+
+impl Sim {
+    /// The dongle runs on its own thread, as it would next to a real car and iPhone.
+    pub async fn start(car: SimCar, prepare: impl FnOnce(&mut CarManager) + Send + 'static) -> Self {
+        let (car_helper, car_addr) = listen(car.clone());
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let (ended_tx, car_session_ended) = oneshot::channel();
+        spawn_fork("sim_dongle", move || {
+            spawn(async move {
+                let (op_tx, op_rx) = mpsc::unbounded();
+                let mut manager = CarManager::new(TeardownGuard::noop(connect(car_addr).await), op_rx, None)
+                    .await
+                    .unwrap();
+                prepare(&mut manager);
+                let (_iphone, addr) = listen(CarPlayRxSession::new(TxAdapter::new(op_tx)));
+                let _ = ready_tx.send(addr);
+                manager.worker().await;
+                let _ = ended_tx.send(());
+            })
+            .detach();
+        });
+        let phone = connect(ready_rx.await.unwrap()).await;
+        phone.record().await.unwrap();
+        Self {
+            car,
+            phone,
+            keyframe_wanted: Default::default(),
+            car_session_ended,
+            _car: car_helper,
+        }
+    }
+
+    pub fn touch(&self, index: usize) {
+        self.car
+            .handle()
+            .send_command_and_forget(Command::HidSendReport(CommandHidSendReport {
+                uuid: TOUCH_UUID.into(),
+                // Taps are never merged, so every report must arrive.
+                hid_report: TouchScreenSingleReport::new(index % 2 == 0, index as u16, 0)
+                    .to_bytes()
+                    .into(),
+                timestamp: None,
+            }));
+    }
+
+    /// Answers every command and notes when the touches among them arrived.
+    pub fn record_touches(&self) -> (AbortOnDropHandle<()>, Arc<Mutex<Vec<Instant>>>) {
+        let phone = self.phone.clone();
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let times = received.clone();
+        let keyframe_wanted = self.keyframe_wanted.clone();
+        let task = spawn(async move {
+            loop {
+                let Some(mut cmd) = phone.pop_command().await else {
+                    continue;
+                };
+                match cmd.command() {
+                    Command::HidSendReport(_) => times.lock().unwrap().push(Instant::now()),
+                    Command::ForceKeyFrame(_) => keyframe_wanted.store(true, Ordering::Relaxed),
+                    _ => {}
+                }
+                cmd.respond_ok();
+            }
+        });
+        (task, received)
+    }
+
+    /// Streams 60 fps video until dropped.
+    pub async fn stream_video(&self) -> (AbortOnDropHandle<()>, Arc<AtomicUsize>) {
+        let mut screen = self
+            .phone
+            .setup_screen(Duration::from_millis(75))
+            .await
+            .unwrap();
+        let pushed = Arc::new(AtomicUsize::new(0));
+        let count = pushed.clone();
+        let keyframe_wanted = self.keyframe_wanted.clone();
+        keyframe_wanted.store(true, Ordering::Relaxed);
+        let task = spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_micros(16_667));
+            for index in 1.. {
+                tick.tick().await;
+                let frame = match keyframe_wanted.swap(false, Ordering::Relaxed) {
+                    // A bare IDR is recognised even where a keyframe behind an AUD is not.
+                    true => screen_frame(&avcc(&[&slice(0x65, 20 * 1024)]))
+                        .video_decode(&config(), &MediaClockSession::new())
+                        .unwrap()
+                        .unwrap(),
+                    false => encoded_frame(index),
+                };
+                if screen.push_frame(frame).await.is_err() {
+                    return;
+                }
+                count.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        (task, pushed)
+    }
+}
+
+/// A car screen whose queue is only emptied once per period, however fast frames arrive.
+pub(super) fn slow_car_screen(period: Duration) -> (ScreenTransmitProxy, AbortOnDropHandle<()>, Arc<AtomicUsize>) {
+    let (mut session, proxy) = screen_transmit();
+    let mut sink = CaptureSink::default();
+    let shown = sink.count.clone();
+    let task = spawn(async move {
+        loop {
+            tokio::time::sleep(period).await;
+            session.reconcile(&mut sink).await.unwrap();
+            sink.frames.lock().unwrap().clear();
+        }
+    });
+    (proxy, task, shown)
+}
+
+async fn measure_touches(name: &str, sim: &Sim, shown: &AtomicUsize, touches: usize) {
+    let (_answers, received) = sim.record_touches();
+    let (_video, pushed) = sim.stream_video().await;
+    // Let the backlog build up first.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+
+    let mut sent = Vec::new();
+    for i in 0..touches {
+        sent.push(Instant::now());
+        sim.touch(i);
+        tokio::time::sleep(Duration::from_millis(9)).await;
+    }
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while received.lock().unwrap().len() < touches {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("touches were lost");
+    let received = received.lock().unwrap();
+    let (pushed, shown) = (pushed.load(Ordering::Relaxed), shown.load(Ordering::Relaxed));
+    println!("{name}: iPhone sent {pushed} frames, car got {shown}");
+    assert!(shown > 50, "video did not reach the car");
+    percentiles(name, sent.iter().zip(received.iter()).map(|(s, r)| *r - *s).collect());
+}
+
+#[tokio::test]
+#[ignore = "benchmark"]
+async fn bench_hid_no_backpressure() {
+    let sim = Sim::start(SimCar::default(), |_| {}).await;
+    measure_touches("touch latency, car keeps up", &sim, &sim.car.frames, 400).await;
+}
+
+#[tokio::test]
+#[ignore = "benchmark"]
+async fn bench_hid_slow_car_socket() {
+    let car = SimCar {
+        frame_time: Duration::from_millis(50),
+        ..Default::default()
+    };
+    let sim = Sim::start(car, |_| {}).await;
+    measure_touches("touch latency, car shows 20 of 60 fps", &sim, &sim.car.frames, 400).await;
+}
+
+#[tokio::test]
+#[ignore = "benchmark"]
+async fn bench_hid_full_car_queue() {
+    // At most 8 or 9 frames per 250 ms get out, while the iPhone sends 15.
+    let (screen, _drain, shown) = slow_car_screen(Duration::from_millis(250));
+    let sim = Sim::start(SimCar::default(), move |manager| {
+        manager.set_car_screen(TeardownGuard::noop(screen));
+    })
+    .await;
+    measure_touches("touch latency, car screen queue full", &sim, &shown, 400).await;
+}

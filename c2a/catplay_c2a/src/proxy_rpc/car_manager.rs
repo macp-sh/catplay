@@ -129,6 +129,11 @@ impl CarManager {
         })
     }
 
+    #[cfg(test)]
+    pub(super) fn set_car_screen(&mut self, screen: TeardownGuard<ScreenTransmitProxy>) {
+        self.overlay.set_car_peer(screen);
+    }
+
     pub fn tx_idle(&self) -> bool {
         match self.tx_current.as_ref() {
             None => true,
