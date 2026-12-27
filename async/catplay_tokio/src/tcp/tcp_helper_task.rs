@@ -229,60 +229,41 @@ impl<F: TcpSession> TcpHelperTask<F> {
     }
 
     async fn sleep(&mut self) {
-        let token = self.token.clone();
-        if token.is_cancelled() {
-            self.sleep_outcome = Some(TcpSleepOutcome::Cancelled);
-            return;
-        }
-
-        match &mut self.state {
+        // Borrows every field on its own: cloning the token would lock it twice on each wakeup.
+        let outcome = match &mut self.state {
+            _ if self.token.is_cancelled() => TcpSleepOutcome::Cancelled,
             TcpHelperTaskState::Bootstrapping { socket } => {
                 select! {
-                    _ = token.cancelled() => {
-                        self.sleep_outcome = Some(TcpSleepOutcome::Cancelled);
-                    }
-                    _ = socket.sleep() => {
-                        self.sleep_outcome = Some(TcpSleepOutcome::Continue);
-                    }
+                    _ = self.token.cancelled() => TcpSleepOutcome::Cancelled,
+                    _ = socket.sleep() => TcpSleepOutcome::Continue,
                 }
             }
-            _ => {
-                let session_arc = self.session.clone();
-                let mut session = session_arc.lock().await;
-                let (init, composites) = match self.initialized_and_composites_mut() {
-                    Ok(v) => v,
-                    Err(e) => {
-                        self.sleep_outcome = Some(TcpSleepOutcome::Error(e));
-                        return;
-                    }
-                };
-
+            TcpHelperTaskState::Initialized(init) => {
+                let mut session = self.session.lock().await;
+                let composites = &mut self.composites;
                 let write = &mut init.write;
                 let framed = &mut init.framed;
                 select! {
-                    _ = token.cancelled() => {
-                        self.sleep_outcome = Some(TcpSleepOutcome::Cancelled);
-                    }
+                    _ = self.token.cancelled() => TcpSleepOutcome::Cancelled,
                     _ = write.writable(), if !composites.is_empty() => {
-                        if let Err(e) = TcpSinkBuffer::<F>::flush_queue(write, composites) {
-                            self.sleep_outcome = Some(TcpSleepOutcome::Error(e.into()));
-                            return;
+                        match TcpSinkBuffer::<F>::flush_queue(write, composites) {
+                            Ok(()) => TcpSleepOutcome::Continue,
+                            Err(e) => TcpSleepOutcome::Error(e.into()),
                         }
-                        self.sleep_outcome = Some(TcpSleepOutcome::Continue);
                     }
                     result = framed.next() => {
                         match result {
-                            Some(Ok(msg)) => self.sleep_outcome = Some(TcpSleepOutcome::Message(msg)),
-                            Some(Err(e)) => self.sleep_outcome = Some(TcpSleepOutcome::Error(e.into())),
-                            None => self.sleep_outcome = Some(TcpSleepOutcome::Eof),
+                            Some(Ok(msg)) => TcpSleepOutcome::Message(msg),
+                            Some(Err(e)) => TcpSleepOutcome::Error(e.into()),
+                            None => TcpSleepOutcome::Eof,
                         }
                     }
-                    Some(_event) = session.sleep() => {
-                        self.sleep_outcome = Some(TcpSleepOutcome::Continue);
-                    }
+                    Some(_event) = session.sleep() => TcpSleepOutcome::Continue,
                 }
             }
-        }
+            TcpHelperTaskState::Eof => TcpSleepOutcome::Error(io::Error::new(io::ErrorKind::UnexpectedEof, "TCP task reached EOF").into()),
+        };
+        self.sleep_outcome = Some(outcome);
     }
 
     async fn on_msg(&mut self, msg: CItem<F::Codec>) -> Result<(), F::Error> {
