@@ -200,33 +200,80 @@ impl<T: EventServerCallback> TcpSession for EventsServer<T> {
 
 impl<T: EventServerCallback> EventSleeper for EventsServer<T> {
     async fn sleep(&mut self) -> Option<EventToken> {
-        if self.inflight.is_empty() && self.pending.is_empty() {
-            return None;
-        }
-
-        self.pump_inflight();
-
-        if let Some((id, resp)) = self.inflight.next().await {
-            self.completed.insert(id, resp);
-
+        // Responses leave in the order of their commands, however the commands finish. Returning `None` for one that
+        // has to wait would stop polling the others.
+        while !self.try_prepare_next_response() {
             self.pump_inflight();
-
-            if self.try_prepare_next_response() {
-                // Wake up, FIFO response available
-                debug!(
-                    "FIFO completion; queue depth = {}; max observed = {}",
-                    self.inflight.len(),
-                    self.max_observed_inflight
-                );
-                Some(EventToken(1))
-            } else {
-                // Out-of-order completion, don't wakeup
-                None
-            }
-        } else {
-            None
+            let (id, resp) = self.inflight.next().await?;
+            self.completed.insert(id, resp);
         }
+
+        debug!(
+            "FIFO completion; queue depth = {}; max observed = {}",
+            self.inflight.len(),
+            self.max_observed_inflight
+        );
+        Some(EventToken(1))
     }
 }
 
 impl<T: EventServerCallback> AsyncShutdown for EventsServer<T> {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        events::{CommandQueue, CommandsClient},
+        msg::CommandSetNightMode,
+        rtsp_frame::{RtspQueue, RtspRequest},
+    };
+    use catplay_tokio::{BytesMutQueue, TcpSinkBuffer};
+    use std::time::Duration;
+
+    fn request() -> RtspRequest {
+        let (queue, mut drain) = RtspQueue::fifo();
+        let command = Command::SetNightMode(CommandSetNightMode { night_mode: true });
+        let _response = queue
+            .send_command(&command, Duration::from_secs(1))
+            .unwrap();
+        drain.drain().remove(0)
+    }
+
+    #[tokio::test]
+    async fn answers_leave_in_order_when_a_later_command_finishes_first() {
+        let (queue, commands) = CommandQueue::new();
+        let mut server = EventsServer::unencrypted(queue, 8);
+        let mut codec = server.init_codec().unwrap();
+        let mut sent = BytesMutQueue::new();
+        let mut sink = TcpSinkBuffer::new(&mut sent, &mut codec);
+        server
+            .on_msg(&mut sink, vec![request().into(), request().into()])
+            .await
+            .unwrap();
+
+        let answer = async {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let (mut first, mut second) = (commands.pop().unwrap(), commands.pop().unwrap());
+            second.respond_status(HttpStatus::NotFound);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            first.respond_status(HttpStatus::Ok);
+        };
+        let serve = async {
+            for _ in 0..2 {
+                // Like the TCP task, which only wakes up for `Some`
+                tokio::select! {
+                    Some(_) = server.sleep() => {}
+                    _ = std::future::pending::<()>() => {}
+                }
+                server.reconcile(&mut sink).await.unwrap();
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(1), async { tokio::join!(answer, serve) })
+            .await
+            .expect("an answer got stuck");
+
+        let sent = String::from_utf8_lossy(sent.first().unwrap()).into_owned();
+        let (first, second) = (sent.find(" 200 ").unwrap(), sent.find(" 404 ").unwrap());
+        assert!(first < second, "{sent}");
+    }
+}
