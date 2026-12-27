@@ -23,7 +23,7 @@ use catplay_util::{
 };
 use log::{debug, error, info, warn};
 
-use crate::carplay_client_session::CarPlayClientSession;
+use crate::{carplay_client_session::CarPlayClientSession, iap2_bridge::Iap2Bridge};
 
 /// CarPlay transmitter (iPhone)
 pub struct CarPlayUsbClientGadget {
@@ -54,8 +54,9 @@ impl CarPlayUsbClientGadget {
         udc: Option<&str>,
         homekit: HomekitStorageRef,
         pinned: bool,
+        bridge: Iap2Bridge,
     ) -> GadgetResult<Reconciler<Self>> {
-        let g = CarPlayPhoneGadget::new_with_csm(udc, iphone_instance, pinned, || CarPlayClientSession::default())?;
+        let g = CarPlayPhoneGadget::new_with_csm(udc, iphone_instance, pinned, move || CarPlayClientSession::new(bridge.clone()))?;
         Ok(Reconciler::new(
             Self {
                 g,

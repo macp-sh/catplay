@@ -5,6 +5,8 @@ mod car_to_iphone_command_task;
 mod hid_forwarder;
 mod hid_touch_layout;
 #[cfg(test)]
+mod iap2_sim;
+#[cfg(test)]
 pub(crate) mod loopback_sim;
 mod modes_arbiter;
 mod overlay_default;

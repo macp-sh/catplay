@@ -6,16 +6,19 @@ use catplay_carplay::{
     carplay_rx::{AirPlayReceiverHandleRef, AirPlayReceiverSink},
     modes::AirPlayModeState,
     msg::{AudioFormat, AudioType, Command, ControllerFeature, InfoMessageResponse, StreamType},
-    rtsp_frame::{RtspError, RtspResponse, RtspResult},
+    rtsp_frame::{HttpStatus, RtspError, RtspResponse, RtspResult},
     screen::rx::ScreenReceiverSinkBox,
 };
+use catplay_carplay_tx_gadget::iap2_bridge::Iap2Bridge;
 use catplay_iap2_client::CsmSessionBox;
+use catplay_mfi::MfiDeficeRef;
 use catplay_util::{AsyncShutdown, EventReconciler, EventSleeper};
 
 use crate::proxy_rpc::tx_adapter::TxAdapter;
 
 pub struct CarPlayRxSession {
     tx: Option<TxAdapter>,
+    iap2: Option<(Iap2Bridge, Option<MfiDeficeRef>)>,
     handle: Option<AirPlayReceiverHandleRef>,
     reject: bool,
 }
@@ -24,14 +27,22 @@ impl CarPlayRxSession {
     pub fn new(tx: TxAdapter) -> Self {
         Self {
             tx: Some(tx),
+            iap2: None,
             handle: None,
             reject: false,
         }
     }
 
+    /// Offers the iPhone an iAP2 session that is connected to the one of the car.
+    pub fn with_iap2(mut self, bridge: Iap2Bridge, mfi: Option<MfiDeficeRef>) -> Self {
+        self.iap2 = Some((bridge, mfi));
+        self
+    }
+
     pub fn reject() -> Self {
         Self {
             tx: None,
+            iap2: None,
             handle: None,
             reject: true,
         }
@@ -91,7 +102,8 @@ impl AirPlayReceiverSink for CarPlayRxSession {
     }
 
     async fn open_iap2(&mut self) -> Option<CsmSessionBox> {
-        None
+        let (bridge, mfi) = self.iap2.as_ref()?;
+        Some(Box::new(bridge.open_iphone(mfi.clone())))
     }
 
     async fn on_info(&mut self, info: &mut InfoMessageResponse) {
@@ -128,6 +140,10 @@ impl AirPlayReceiverSink for CarPlayRxSession {
 
     async fn on_command_raw(&mut self, command: &Command) -> RtspResult<RtspResponse> {
         self.reject_if_needed()?;
+        if matches!(command, Command::IApSendMessage(_)) {
+            // For the session from open_iap2(), not for the car
+            return Ok(RtspResponse::new(None, HttpStatus::Ok));
+        }
         self.tx().proxy_cmd_and_spy(command).await
     }
 

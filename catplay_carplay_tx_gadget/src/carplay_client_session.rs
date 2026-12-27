@@ -3,7 +3,6 @@ use std::time::Instant;
 use async_trait::async_trait;
 use catplay_csm::{
     decoder::{AsCsmPacket, CsmFlag, CsmPacked, CsmPacketBox, CsmPacketId, CsmPacketUtil},
-    files::FileTransferSetupMetaType,
     msg::*,
 };
 use catplay_iap2_client::{CsmClientHandleRef, CsmSession, CsmSessionError, CsmSessionResult};
@@ -15,12 +14,24 @@ use catplay_lingo::{
 use catplay_mfi::{MfiVersion, detect_mfi_version};
 use log::{debug, warn};
 
+use crate::iap2_bridge::Iap2Bridge;
+
 #[derive(Default)]
 pub struct CarPlayClientSession {
     id: IdentificationInformation,
     rejected_start_session: bool,
     start: Option<Instant>,
-    artwork_tx: Option<u8>,
+
+    bridge: Iap2Bridge,
+    bridge_id: Option<u64>,
+}
+
+impl Drop for CarPlayClientSession {
+    fn drop(&mut self) {
+        if let Some(id) = self.bridge_id {
+            self.bridge.disconnect_car(id);
+        }
+    }
 }
 
 fn rejected_ids(declared: &[u16], unsupported: &[u16]) -> Option<CsmPacked<u16>> {
@@ -33,6 +44,16 @@ fn rejected_ids(declared: &[u16], unsupported: &[u16]) -> Option<CsmPacked<u16>>
 }
 
 impl CarPlayClientSession {
+    pub fn new(bridge: Iap2Bridge) -> Self {
+        Self {
+            id: Default::default(),
+            rejected_start_session: false,
+            start: None,
+            bridge,
+            bridge_id: None,
+        }
+    }
+
     pub fn send(&mut self, packet: &dyn AsCsmPacket, handle: &CsmClientHandleRef) -> CsmSessionResult<()> {
         warn!(
             "<- Outgoing packet @ {:?}: {:?}",
@@ -46,127 +67,6 @@ impl CarPlayClientSession {
     fn send_legacy(handle: &CsmClientHandleRef, outgoing: Outgoing) -> CsmSessionResult<()> {
         warn!("iAP1 TX: {:?} transaction={:?}", outgoing.message, outgoing.transaction);
         handle.send_lingo(outgoing)
-    }
-
-    pub fn send_now_playing(&mut self, handle: CsmClientHandleRef) -> CsmSessionResult<()> {
-        let first_tx = handle.send_file_reserve();
-        let next_tx = handle.send_file_reserve();
-
-        let reset = [
-            NowPlayingUpdate {
-                media_item_attributes: Some(NowPlayingUpdateMediaItemAttributes {
-                    media_item_persistent_identifier: Some(0),
-                    media_item_title: Some("".into()),
-                    media_item_playback_duration_in_milliseconds: Some(0),
-                    media_item_album_title: Some("".into()),
-                    media_item_album_track_number: Some(0),
-                    media_item_album_track_count: Some(0),
-                    media_item_album_disc_number: Some(0),
-                    media_item_album_disc_count: Some(0),
-                    media_item_artist: Some("".into()),
-                    media_item_genre: Some("".into()),
-                    media_item_composer: Some("".into()),
-                    media_item_is_like_supported: Some(false),
-                    media_item_is_ban_supported: Some(false),
-                    media_item_is_liked: Some(false),
-                    media_item_is_banned: Some(false),
-                    media_item_artwork_file_transfer_identifier: first_tx,
-                    media_item_chapter_count: Some(0),
-                    ..NowPlayingUpdateMediaItemAttributes::default()
-                }),
-                playback_attributes: Some(NowPlayingUpdatePlaybackAttributes {
-                    playback_status: Some(PlaybackStatus::Stopped),
-                    playback_elapsed_time_in_milliseconds: Some(0),
-                    playback_queue_index: Some(0),
-                    playback_queue_count: Some(0),
-                    playback_queue_chapter_index: Some(0),
-                    playback_shuffle_mode: Some(PlaybackShuffle::Off),
-                    playback_repeat_mode: Some(PlaybackRepeat::Off),
-                    playback_app_name: Some("".into()),
-                    playback_media_library_unique_identifier: Some("".into()),
-                    playback_apple_music_radio_ad: Some(false),
-                    playback_apple_music_radio_station_name: Some("".into()),
-                    playback_apple_music_radio_station_media_playlist_id: Some(0),
-                    playback_speed: Some(0),
-                    playback_set_elapsed_time_available: Some(false),
-                    playback_queue_list_avail: Some(false),
-                    playback_queue_list_transfer_id: None,
-                    playback_app_bundle_id: Some("".into()),
-                    ..NowPlayingUpdatePlaybackAttributes::default()
-                }),
-            },
-            NowPlayingUpdate {
-                media_item_attributes: None,
-                playback_attributes: Some(NowPlayingUpdatePlaybackAttributes {
-                    playback_status: Some(PlaybackStatus::Stopped),
-                    playback_elapsed_time_in_milliseconds: Some(0),
-                    playback_queue_index: Some(0),
-                    playback_queue_count: Some(0),
-                    playback_queue_chapter_index: Some(0),
-                    playback_shuffle_mode: Some(PlaybackShuffle::Off),
-                    playback_repeat_mode: Some(PlaybackRepeat::Off),
-                    playback_app_name: Some("".into()),
-                    playback_media_library_unique_identifier: Some("".into()),
-                    playback_apple_music_radio_ad: Some(false),
-                    playback_apple_music_radio_station_name: Some("".into()),
-                    playback_apple_music_radio_station_media_playlist_id: Some(0),
-                    playback_speed: Some(100),
-                    playback_set_elapsed_time_available: Some(false),
-                    playback_app_bundle_id: Some("".into()),
-                    ..NowPlayingUpdatePlaybackAttributes::default()
-                }),
-            },
-            NowPlayingUpdate {
-                media_item_attributes: Some(NowPlayingUpdateMediaItemAttributes {
-                    media_item_persistent_identifier: Some(0),
-                    media_item_title: Some("".into()),
-                    media_item_playback_duration_in_milliseconds: Some(0),
-                    media_item_album_title: Some("".into()),
-                    media_item_album_track_number: Some(0),
-                    media_item_album_track_count: Some(0),
-                    media_item_album_disc_number: Some(0),
-                    media_item_album_disc_count: Some(0),
-                    media_item_artist: Some("".into()),
-                    media_item_genre: Some("".into()),
-                    media_item_composer: Some("".into()),
-                    media_item_is_like_supported: Some(false),
-                    media_item_is_ban_supported: Some(false),
-                    media_item_is_liked: Some(false),
-                    media_item_is_banned: Some(false),
-                    media_item_chapter_count: Some(0),
-                    ..NowPlayingUpdateMediaItemAttributes::default()
-                }),
-                playback_attributes: None,
-            },
-            NowPlayingUpdate {
-                media_item_attributes: None,
-                playback_attributes: Some(NowPlayingUpdatePlaybackAttributes {
-                    playback_queue_list_avail: Some(false),
-                    ..NowPlayingUpdatePlaybackAttributes::default()
-                }),
-            },
-            NowPlayingUpdate {
-                media_item_attributes: Some(NowPlayingUpdateMediaItemAttributes {
-                    media_item_artwork_file_transfer_identifier: next_tx,
-                    ..NowPlayingUpdateMediaItemAttributes::default()
-                }),
-                playback_attributes: None,
-            },
-        ];
-        for i in reset {
-            self.send(&i, &handle)?;
-        }
-
-        if let Some(first_tx) = first_tx {
-            handle.send_file(first_tx, FileTransferSetupMetaType::NowPlayingArtworkData.into(), &[], Vec::new());
-        }
-        if let Some(next_tx) = next_tx {
-            handle.send_file(next_tx, FileTransferSetupMetaType::NowPlayingArtworkData.into(), &[], Vec::new());
-        }
-
-        self.artwork_tx = first_tx;
-
-        Ok(())
     }
 
     async fn handle_legacy_message(
@@ -708,6 +608,11 @@ impl CsmSession for CarPlayClientSession {
         if self.start.is_none() {
             self.start.replace(Instant::now());
         }
+        // Arrives every second, and has no place in a log
+        if let Some(location) = packet.cast::<LocationInformation>() {
+            self.bridge.on_car_location(location);
+            return Ok(());
+        }
         warn!("-> Incoming packet @ {:?}: {:?}", Instant::now() - self.start.unwrap(), packet);
 
         if let Some(id) = IdentificationInformation::cast(&packet) {
@@ -729,6 +634,7 @@ impl CsmSession for CarPlayClientSession {
 
             self.rejected_start_session = false;
             self.id = id.clone();
+            self.bridge_id = Some(self.bridge.connect_car(_handle.clone(), id.clone()));
             self.send(&IdentificationAccepted::default(), &_handle)?;
             self.send(&RequestAuthenticationCertificate::default(), &_handle)?;
 
@@ -807,25 +713,8 @@ impl CsmSession for CarPlayClientSession {
                 // )?;
             }
 
-            // iPhone does this GPS probe, but:
-            // - it's probably irrelevant for compatibility
-            // - by placing it here we don't properly gate it to be after power negotiations
-            if false {
-                self.send(
-                    &StartLocationInformation {
-                        global_positioning_system_fix_data: CsmFlag::Yes,
-                        recommended_minimum_specific_gps_transit_data: CsmFlag::Yes,
-                        gps_satellites_in_view: CsmFlag::No,
-                        vehicle_speed_data: CsmFlag::Yes,
-                        vehicle_gyro_data: CsmFlag::No,
-                        vehicle_accelerometer_data: CsmFlag::No,
-                        vehicle_heading_data: CsmFlag::No,
-                        ..StartLocationInformation::default()
-                    },
-                    &_handle,
-                )?;
-                self.send(&StopLocationInformation {}, &_handle)?;
-            }
+            // Asks for location if an iPhone is already waiting for it
+            self.bridge.on_car_authenticated();
             /*
                        NowPlayingUpdate { media_item: Some(MediaItem { persistent_id: None, title: None, media_type: [], rating: None, playback_duration_in_ms: None, album_persistent_id: None, album_title: None, album_track_number: None, album_track_count: None, album_disc_number: None, album_disc_count: None, artist_persistent_id: None, artist: None, album_artist_persistent_id: None, album_artist: None, genre_persistent_id: None, genre: None, composer_persistent_id: None, composer: None, is_part_of_compilation: None, is_like_supported: None, is_ban_supported: None, is_liked: None, is_banned: None, is_resident_on_device: None, artwork_file_transfer_id: Some(129), chapter_count: None }), playback_attributes: None }
             */
@@ -842,8 +731,19 @@ impl CsmSession for CarPlayClientSession {
         }
 
         if let Some(snpu) = packet.cast::<StartNowPlayingUpdates>() {
-            debug!("Got now playing request??: {snpu:?}");
-            self.send_now_playing(_handle.clone())?;
+            self.bridge.on_car_start_now_playing(snpu);
+        }
+
+        if packet.cast::<StopNowPlayingUpdates>().is_some() {
+            self.bridge.on_car_stop_now_playing();
+        }
+
+        if let Some(request) = packet.cast::<SetNowPlayingInformation>() {
+            self.bridge.on_car_set_now_playing(request);
+        }
+
+        if let Some(status) = packet.cast::<GPRMCDataStatusValuesNotification>() {
+            self.bridge.on_car_gprmc_status(status);
         }
 
         if let Some(request) = packet.cast::<StartBluetoothConnectionUpdates>() {

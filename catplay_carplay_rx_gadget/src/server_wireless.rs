@@ -62,6 +62,7 @@ pub struct CarPlayWirelessGadget<T: AirPlayReceiverSink> {
     burst_wakeups: bool,
 
     unglitcher: Unglitcher,
+    new_identity: Option<CarPlaySessionIdentity>,
 }
 
 impl<T: AirPlayReceiverSink> CarPlayWirelessGadget<T> {
@@ -107,6 +108,7 @@ impl<T: AirPlayReceiverSink> CarPlayWirelessGadget<T> {
                 bt_last_connect_cached: None,
                 burst_wakeups: false,
                 unglitcher: Unglitcher::new(UnglitchConfig::for_iface(iface)),
+                new_identity: None,
             },
             Ok(LocalState::Initial),
         )
@@ -282,6 +284,11 @@ impl<T: AirPlayReceiverSink> CarPlayWirelessGadget<T> {
         None
     }
 
+    /// How we introduce ourselves to iPhones over Bluetooth. Returned once, and again after a restart.
+    pub fn take_new_identity(&mut self) -> Option<CarPlaySessionIdentity> {
+        self.new_identity.take()
+    }
+
     pub fn set_invites_blocked(&mut self, blocked: bool) {
         self.invites_blocked = blocked;
     }
@@ -409,6 +416,7 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
                     ..CarPlaySessionIdentity::default()
                 };
 
+                self.new_identity = Some(identity.clone());
                 let cb = move || CarPlayServerSession::new(mfi.clone(), identity.clone()).0;
                 let mut mgr = BluetoothManager::new(false, true, true, hci, cb);
                 mgr.start()

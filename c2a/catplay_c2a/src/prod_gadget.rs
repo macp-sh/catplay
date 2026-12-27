@@ -10,7 +10,10 @@ use catplay_carplay::{
     rtsp_frame::RtspError,
 };
 use catplay_carplay_rx_gadget::{CarPlayWirelessGadget, CarPlayWirelessGadgetError, CarPlayWirelessGadgetState};
-use catplay_carplay_tx_gadget::client::{CarPlayUsbClientGadget, CarPlayUsbClientGadgetError, CarPlayUsbClientGadgetStatus};
+use catplay_carplay_tx_gadget::{
+    client::{CarPlayUsbClientGadget, CarPlayUsbClientGadgetError, CarPlayUsbClientGadgetStatus},
+    iap2_bridge::Iap2Bridge,
+};
 use catplay_hap::HomekitStorageRef;
 use catplay_iap2_usb::GadgetError;
 use catplay_mfi::MfiDeficeRef;
@@ -53,6 +56,7 @@ pub struct ProdGadget {
     pending_transmitter: Arc<TokioMutex<Option<TeardownGuard<AirPlayTransmitterImpl>>>>,
 
     last_tx: Arc<Mutex<Option<ProdGadgetSession>>>,
+    iap2: Iap2Bridge,
     burst_wakeups: bool,
 }
 
@@ -115,6 +119,7 @@ impl ProdGadget {
                 tx: None,
                 pending_transmitter: Default::default(),
                 last_tx: Default::default(),
+                iap2: Default::default(),
                 burst_wakeups: false,
             },
             Ok(ProdGadgetState::Initial),
@@ -250,6 +255,8 @@ impl Reconcilable for ProdGadget {
                 Some(&self.cfg.bt_cache_file),
                 {
                     let car = self.last_tx.clone();
+                    let iap2 = self.iap2.clone();
+                    let mfi = self.cfg.mfi.clone();
 
                     move || {
                         let Some(car) = ProdGadgetSession::current(&car) else {
@@ -257,7 +264,7 @@ impl Reconcilable for ProdGadget {
                         };
 
                         let sess = TxAdapter::new(car.proxy_tx.clone());
-                        CarPlayRxSession::new(sess)
+                        CarPlayRxSession::new(sess).with_iap2(iap2.clone(), mfi.clone())
                     }
                 },
             ));
@@ -270,6 +277,7 @@ impl Reconcilable for ProdGadget {
                 self.cfg.udc_tx.as_deref(),
                 self.cfg.homekit_tx.clone(),
                 false,
+                self.iap2.clone(),
             )
             .map_err(|err| LocalError::FailedToSetupUsbClient(err))?;
             self.tx.replace(gadget);
@@ -283,6 +291,9 @@ impl Reconcilable for ProdGadget {
 
         let tx = self.tx.as_mut().unwrap();
         let rx = self.rx.as_mut().unwrap();
+        if let Some(identity) = rx.child_mut().take_new_identity() {
+            self.iap2.set_identity(identity);
+        }
         if pending_transmitter.is_none()
             && let Some(transmitter) = tx.child_mut().pop_transmitter()
         {

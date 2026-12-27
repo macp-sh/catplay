@@ -699,7 +699,7 @@ impl EventReconciler for SimCar {
 
 type RtspHelper = TcpHelper<RtspReceiver<AirPlayReceiver>>;
 
-fn listen(sink: impl AirPlayReceiverSink) -> (RtspHelper, SocketAddr) {
+pub(super) fn listen(sink: impl AirPlayReceiverSink) -> (RtspHelper, SocketAddr) {
     let receiver = AirPlayReceiver::new(
         "sim",
         MacAddr6::default(),
@@ -717,7 +717,7 @@ fn listen(sink: impl AirPlayReceiverSink) -> (RtspHelper, SocketAddr) {
     .unwrap()
 }
 
-async fn connect(peer_ip: SocketAddr) -> AirPlayTransmitterProxyRef {
+pub(super) async fn connect(peer_ip: SocketAddr) -> AirPlayTransmitterProxyRef {
     AirPlayTransmitterProxy::connect(AirPlayTransmitterBootstrap {
         homekit: HomekitStorageFile::memory(),
         peer_ip,
