@@ -6,7 +6,8 @@ use std::{
 
 use catplay_carplay::{
     carplay_rx::sink::AirPlayServerShared,
-    carplay_tx::{AirPlayTransmitterImpl, AirPlayTransmitterSessionError, TeardownGuard},
+    carplay_tx::{AirPlayTransmitterImpl, AirPlayTransmitterProxyRef, AirPlayTransmitterSessionError, TeardownGuard},
+    rtsp_frame::RtspError,
 };
 use catplay_carplay_rx_gadget::{CarPlayWirelessGadget, CarPlayWirelessGadgetError, CarPlayWirelessGadgetState};
 use catplay_carplay_tx_gadget::client::{CarPlayUsbClientGadget, CarPlayUsbClientGadgetError, CarPlayUsbClientGadgetStatus};
@@ -64,6 +65,9 @@ pub enum ProdGadgetError {
 
     #[error("Failed to setup usb client, missing udc? {0}")]
     FailedToSetupUsbClient(GadgetError),
+
+    #[error("Failed to start the car session: {0}")]
+    CarSession(RtspError),
 
     #[error("Transmitter reached eof before pickup: {0}")]
     UnpickedTransmitterEof(#[from] AirPlayTransmitterSessionError),
@@ -137,6 +141,33 @@ impl AsyncShutdown for ProdGadget {
 #[derive(Clone)]
 pub struct ProdGadgetSession {
     pub proxy_tx: mpsc::UnboundedSender<TxAdapterOp>,
+}
+
+impl ProdGadgetSession {
+    /// Starts the [CarManager] of a car that has just connected.
+    pub async fn start(car: TeardownGuard<AirPlayTransmitterProxyRef>, persist_dir: Option<PathBuf>) -> LocalResult<Self> {
+        let (proxy_tx, proxy_rx) = mpsc::unbounded();
+        CarManager::new(car, proxy_rx, persist_dir)
+            .await
+            .map_err(LocalError::CarSession)?
+            .background();
+        Ok(Self { proxy_tx })
+    }
+
+    /// False once the [CarManager] is gone, usually because the car has disconnected.
+    pub fn is_alive(&self) -> bool {
+        !self.proxy_tx.is_closed()
+    }
+
+    /// Returns the current session, and forgets it if it is over.
+    fn current(last: &Mutex<Option<Self>>) -> Option<Self> {
+        let mut last = last.lock().unwrap();
+        if last.as_ref().is_some_and(|session| !session.is_alive()) {
+            info!("Car session is over");
+            last.take();
+        }
+        last.clone()
+    }
 }
 
 impl EventSleeper for ProdGadget {
@@ -221,7 +252,7 @@ impl Reconcilable for ProdGadget {
                     let car = self.last_tx.clone();
 
                     move || {
-                        let Some(car) = car.lock().unwrap().clone() else {
+                        let Some(car) = ProdGadgetSession::current(&car) else {
                             return CarPlayRxSession::reject();
                         };
 
@@ -258,17 +289,12 @@ impl Reconcilable for ProdGadget {
             debug!("Got a transmitter");
             // pending_transmitter.replace(transmitter);
 
-            let proxy_chan = mpsc::unbounded();
-            let car_state = ProdGadgetSession { proxy_tx: proxy_chan.0 };
-
-            let transmitter2 = CarManager::new(transmitter, proxy_chan.1, self.cfg.persist_dir.clone());
-            transmitter2.await.expect("TODO").background();
-            self.last_tx.lock().unwrap().replace(car_state);
+            let session = ProdGadgetSession::start(transmitter, self.cfg.persist_dir.clone()).await?;
+            self.last_tx.lock().unwrap().replace(session);
         }
 
-        // TODO: this doesn't properly go back to `blocked` after transmit session is closed
         rx.child_mut()
-            .set_invites_blocked(self.last_tx.lock().unwrap().is_none());
+            .set_invites_blocked(ProdGadgetSession::current(&self.last_tx).is_none());
 
         match _status {
             ProdGadgetState::Initial => ProdGadgetState::WaitingForUdc.into(),
@@ -297,5 +323,43 @@ impl Reconcilable for ProdGadget {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proxy_rpc::loopback_sim::{SimCar, connect_car};
+
+    #[tokio::test]
+    async fn session_is_forgotten_once_the_car_has_left() {
+        let (car, transmitter) = connect_car(SimCar::default()).await;
+        let session = ProdGadgetSession::start(transmitter, None).await.unwrap();
+        let last = Mutex::new(Some(session));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(ProdGadgetSession::current(&last).is_some());
+
+        drop(car);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while ProdGadgetSession::current(&last).is_some() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the session outlived the car");
+        assert!(last.lock().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn car_without_a_display_is_an_error_instead_of_a_panic() {
+        let (_car, transmitter) = connect_car(SimCar {
+            without_display: true,
+            ..Default::default()
+        })
+        .await;
+        assert!(matches!(
+            ProdGadgetSession::start(transmitter, None).await,
+            Err(ProdGadgetError::CarSession(_))
+        ));
     }
 }
