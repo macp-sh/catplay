@@ -21,6 +21,13 @@ pub trait ScreenReceiverSink: Send + AsyncShutdownDyn + 'static {
         Ok(())
     }
 
+    /// Whether [Self::process_frame] takes frames with the length prefixes they arrived with, see [EncodedVideoFrame::framing].
+    ///
+    /// Otherwise frames are converted to Annex-B first, which is what decoders expect.
+    fn accepts_length_prefixed(&self) -> bool {
+        false
+    }
+
     /// A received frame is provided for consumption(to be scheduled by the user for presentation as close to PTS as possible).
     ///
     /// Any errors returned here are critical and will result in session termination.

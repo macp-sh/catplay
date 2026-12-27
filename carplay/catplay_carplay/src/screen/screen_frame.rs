@@ -226,7 +226,7 @@ impl ScreenFrame {
             header,
             header_buf,
             data,
-            chacha_tag_buf: BytesMut::with_capacity(16),
+            chacha_tag_buf: BytesMut::new(),
             nal_offset_cache: Vec::new(),
         }
     }

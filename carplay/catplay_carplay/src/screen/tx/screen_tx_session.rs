@@ -1,5 +1,4 @@
 use std::{
-    collections::VecDeque,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -14,24 +13,20 @@ use crate::{
     clock::MediaClockBox,
     rtsp_frame::{RtspError, RtspResult},
     screen::{
-        ScreenFrame, ScreenFrameCodec, ScreenFrameCodecFlags, ScreenOpCode, ScreenSenderStats, tx::screen_tx_proxy::ScreenTransmitProxy,
+        ScreenFrame, ScreenFrameCodec, ScreenFrameCodecFlags, ScreenOpCode, ScreenSenderStats,
+        tx::screen_tx_proxy::{ScreenTransmitProxy, ScreenTransmitQueue},
     },
     video::{AvccConfigExtended, EncodedVideoFrame},
 };
 
 pub enum ScreenTransmitOp {
-    Configure(AvccConfigExtended),
+    Configure(Arc<AvccConfigExtended>),
     Frame(EncodedVideoFrame),
-    TransmitterDropped,
 }
 
 impl ScreenTransmitOp {
     pub fn is_frame(&self) -> bool {
         matches!(self, ScreenTransmitOp::Frame(_))
-    }
-
-    pub fn is_shutdown(&self) -> bool {
-        matches!(self, ScreenTransmitOp::TransmitterDropped)
     }
 
     pub fn is_configure(&self) -> bool {
@@ -40,8 +35,6 @@ impl ScreenTransmitOp {
 }
 
 pub struct ScreenTransmitSession {
-    closed: Arc<Mutex<bool>>,
-
     clock: MediaClockBox,
     cipher: AirPlayStreamEncryption,
     stream_connection_id: u64,
@@ -50,7 +43,7 @@ pub struct ScreenTransmitSession {
     last_keepalive: Instant,
     keep_alive_send_stats_as_body: bool,
 
-    pending_ops: Arc<Mutex<VecDeque<ScreenTransmitOp>>>,
+    queue: Arc<Mutex<ScreenTransmitQueue>>,
     nal_size_len: usize,
     frames_since_keepalive: u32,
     bytes_since_keepalive: u64,
@@ -74,23 +67,19 @@ impl ScreenTransmitSession {
         keep_alive_send_stats_as_body: bool,
         stream_latency: Duration,
     ) -> (Self, ScreenTransmitProxy) {
-        let pending_ops = Arc::new(Mutex::new(VecDeque::with_capacity(max_pending_frames * 4)));
-        let closed = Arc::new(Mutex::new(false));
+        let queue = Arc::new(Mutex::new(ScreenTransmitQueue::with_capacity(max_pending_frames * 4)));
         let notify_frame_added = Notify::new();
         let notify_frame_consumed = Notify::new();
 
         let proxy = ScreenTransmitProxy::new(
             stream_latency,
-            pending_ops.clone(),
-            closed.clone(),
+            queue.clone(),
             notify_frame_added.clone(),
             notify_frame_consumed.clone(),
             max_pending_frames,
         );
 
         let me = Self {
-            closed,
-
             clock,
             cipher,
             stream_connection_id,
@@ -104,7 +93,7 @@ impl ScreenTransmitSession {
             queued_frames_sum: 0,
             queued_frames_samples: 0,
 
-            pending_ops,
+            queue,
             notify_frame_added,
             notify_frame_consumed,
         };
@@ -139,7 +128,7 @@ impl ScreenTransmitSession {
     }
 
     fn close(&mut self) {
-        *self.closed.lock().unwrap() = true;
+        self.queue.lock().unwrap().close();
         self.notify_frame_consumed.notify();
     }
 }
@@ -159,22 +148,26 @@ impl TcpSession for ScreenTransmitSession {
     }
 
     async fn reconcile(&mut self, sink: &mut dyn TcpSink<Self>) -> RtspResult<()> {
-        let mut ops = self.pending_ops.lock().unwrap();
-        let shutting_down = ops.iter().any(|op| op.is_shutdown());
-        let writable = sink.is_writable() || shutting_down;
-
-        if !writable {
+        if !sink.is_writable() {
             debug!("Skip reconcile, socket unwritable");
             return Ok(());
         }
 
-        if self.keep_alive_send_stats_as_body {
-            self.queued_frames_sum += ops.iter().filter(|op| op.is_frame()).count() as u64;
-            self.queued_frames_samples += 1;
-        }
+        let pending = {
+            let queue = self.queue.lock().unwrap();
+            if self.keep_alive_send_stats_as_body {
+                self.queued_frames_sum += queue.frames() as u64;
+                self.queued_frames_samples += 1;
+            }
+            queue.len()
+        };
 
-        while let Some(elem) = ops.pop_front() {
-            match elem {
+        for _ in 0..pending {
+            // Writing encrypts the frame. Not holding the lock meanwhile keeps the thread that adds frames running.
+            let Some(op) = self.queue.lock().unwrap().pop() else {
+                break;
+            };
+            match op {
                 ScreenTransmitOp::Configure(config) => {
                     debug!("Writing AVCC config now");
                     self.nal_size_len = config.avcc.nal_size_len;
@@ -191,19 +184,13 @@ impl TcpSession for ScreenTransmitSession {
                     sink.write_composite(screen_frame)?;
                     self.notify_frame_consumed.notify();
                 }
-                _ => {}
             }
         }
-        drop(ops);
 
         // Send periodic keep-alives (if outside low-power mode)
         let now = Instant::now();
         if !self.keep_alive_interval.is_zero() && now > self.last_keepalive + self.keep_alive_interval {
             sink.write(self.create_keep_alive(now))?;
-        }
-
-        if shutting_down {
-            return Err(RtspError::DisconnectNow);
         }
 
         Ok(())

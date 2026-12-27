@@ -1,4 +1,4 @@
-use super::proxy_screen::ScreenProxyOp;
+use super::proxy_screen::{ForwardedDisplay, FrameForwarder, ScreenProxyOp};
 use crate::{
     proxy_rpc::OverlayPolicyDefault,
     ui::{UiRenderer, UiResult, UiState},
@@ -23,6 +23,9 @@ use std::{
 use tokio::task::spawn_blocking;
 
 const OVERLAY_REPEAT: Duration = Duration::from_millis(500);
+/// When to try again after the car had no room for an overlay frame.
+const OVERLAY_RETRY: Duration = Duration::from_millis(50);
+const OVERLAY_LATENCY: Duration = Duration::from_millis(75);
 
 pub struct OverlayManager {
     width: u32,
@@ -125,87 +128,71 @@ impl OverlayManager {
         }
     }
 
-    async fn reconcile_screen_iphone(&mut self) {
-        let Some(op) = self.iphone_screen_rx.as_mut().and_then(|rx| rx.take()) else {
+    fn reconcile_screen_iphone(&mut self) {
+        // [FrameForwarder] takes the frames that can go to the car
+        let forwarding = self.overlay_current.is_none() && self.lazy_screen.is_some();
+        let Some(op) = self
+            .iphone_screen_rx
+            .as_mut()
+            .and_then(|rx| match rx.peek() {
+                Some(op) if op.is_frame() && forwarding => None,
+                _ => rx.take(),
+            })
+        else {
             return;
         };
 
         match op {
-            ScreenProxyOp::IphoneFrame { frame, handle, consumed } => {
-                if self.overlay_current.is_some() {
-                    debug!("Dropping iPhone frame because overlay is active");
-                    let _ = consumed.send(());
-                    return;
-                }
-
-                let Some(lazy_screen) = self.lazy_screen.as_mut() else {
-                    warn!("Dropping frame, no screen");
-                    let _ = consumed.send(());
-                    return;
-                };
-
-                let pts = frame.pts;
-                match lazy_screen.push_frame(frame).await {
-                    Err((ScreenTransmitError::NeedsKeyframe, _frame)) => {
-                        warn!("Dropping iPhone delta frame, requesting a keyframe ASAP");
-                        handle.request_keyframe();
-                    }
-                    Err((err, _frame)) => {
-                        warn!("Sink rejected iPhone frame?: {err}");
-                    }
-                    Ok(()) => {
-                        debug!("Proxied iPhone frame at pts = {}", pts);
-                    }
-                }
-                let _ = consumed.send(());
+            ScreenProxyOp::IphoneFrame { .. } if self.overlay_current.is_some() => {
+                debug!("Dropping iPhone frame because overlay is active");
             }
+            ScreenProxyOp::IphoneFrame { .. } => warn!("Dropping frame, no screen"),
             ScreenProxyOp::IphoneStreamStart { .. } => self.iphone_screen_active = true,
             ScreenProxyOp::IphoneStreamFinish => self.iphone_screen_active = false,
-            _ => {}
+            ScreenProxyOp::IphoneConfig { .. } => {}
         }
     }
 
-    async fn reconcile_overlay_frame(&mut self) {
-        // If last overlay was rendered before SETUP, unglitch by sending a copy of the overlay keyframe
-        // Check if we have a FIFO rendered frame to publish
-        let Some(lazy_screen) = self.lazy_screen.as_mut() else {
+    fn reconcile_overlay_frame(&mut self) {
+        let Some(lazy_screen) = self.lazy_screen.as_ref() else {
             return;
         };
 
-        let rendered = self.overlay_render_queue.take();
-        if self.overlay_current.is_some()
-            && !matches!(rendered, Some(Ok(_)))
-            && (lazy_screen.needs_keyframe() || matches!(self.next_overlay_repeat, Deadline::SleepUntil(at) if at <= Instant::now()))
-            && let Some(mut keyframe) = self.overlay_last_keyframe.clone()
-        {
-            self.next_overlay_repeat = deadline_after(OVERLAY_REPEAT);
-            keyframe.pts = (Instant::now() + Duration::from_millis(75)).into();
-
-            if let Err((err, _)) = lazy_screen.push_frame(keyframe).await {
-                warn!("Sink rejected UI frame?: {err}");
-                // TODO: critical
-            }
-        }
-
-        // TODO dont use push_frame.await; queue instead
-        match rendered {
-            Some(Ok(mut frame)) => match self.overlay_current.is_some() {
-                false => {
+        // Check if we have a FIFO rendered frame to publish
+        match self.overlay_render_queue.take() {
+            Some(Ok(frame)) => {
+                if self.overlay_current.is_some() {
+                    self.overlay_last_keyframe.replace(frame);
+                    self.send_overlay_keyframe();
+                } else {
                     warn!("Dropped rendered overlay frame, because overlay is already disabled by now");
                 }
-                true => {
-                    frame.pts = (Instant::now() + Duration::from_millis(75)).into();
-                    self.overlay_last_keyframe.replace(frame.clone());
-                    self.next_overlay_repeat = deadline_after(OVERLAY_REPEAT);
-
-                    if let Err((err, _)) = lazy_screen.push_frame(frame).await {
-                        warn!("Sink rejected UI frame?: {err}");
-                        // TODO: critical
-                    }
-                }
-            },
+                return;
+            }
             Some(Err(err)) => error!("Failed to render overlay frame: {err}"),
-            _ => {}
+            None => {}
+        }
+
+        // If last overlay was rendered before SETUP, unglitch by sending a copy of the overlay keyframe
+        let repeat_due = matches!(self.next_overlay_repeat, Deadline::SleepUntil(at) if at <= Instant::now());
+        if self.overlay_current.is_some() && (lazy_screen.needs_keyframe() || repeat_due) {
+            self.send_overlay_keyframe();
+        }
+    }
+
+    /// Every overlay frame is a keyframe, so one that doesn't fit can be left out: a later try sends the newest.
+    fn send_overlay_keyframe(&mut self) {
+        let (Some(lazy_screen), Some(mut keyframe)) = (self.lazy_screen.as_mut(), self.overlay_last_keyframe.clone()) else {
+            return;
+        };
+
+        keyframe.pts = (Instant::now() + OVERLAY_LATENCY).into();
+        self.next_overlay_repeat = deadline_after(OVERLAY_REPEAT);
+        match lazy_screen.try_push_frame(keyframe) {
+            Ok(()) => {}
+            Err((ScreenTransmitError::QueueOverflow, _)) => self.next_overlay_repeat = deadline_after(OVERLAY_RETRY),
+            // TODO: critical
+            Err((err, _)) => warn!("Sink rejected UI frame?: {err}"),
         }
     }
 
@@ -213,30 +200,21 @@ impl OverlayManager {
         self.policy.set_peer_state(self.peer_state());
         let _ = self.policy.reconcile().await;
 
-        let overlay_next = self.policy.overlay();
+        let next = self.policy.overlay();
+        if self.overlay_current == next {
+            return;
+        }
 
-        debug!("reconcile_overlay_next");
-        match (self.overlay_current.clone(), overlay_next.clone()) {
-            (None, None) => {
-                // Overlay stays inactive
-            }
-            (Some(_), None) => {
+        match &next {
+            None => {
                 // Deactivate overlay and request iPhone keyframe
                 self.clear_render_queue();
                 self.reset_overlay();
             }
-            (Some(old), Some(current)) if old == current => {
-                // Overlay stays the same.
-                // Consider repeating the keyframe or ticking the UI animation if needed.
-                // self.overlay_current.unwrap().tick();
-            }
-            (_, Some(next)) => {
-                // Something new to render
-                self.push_overlay_queue(next);
-            }
+            // Something new to render
+            Some(state) => self.push_overlay_queue(state.clone()),
         }
-
-        self.overlay_current = overlay_next.clone();
+        self.overlay_current = next;
     }
 
     fn peer_state(&self) -> OverlayPeerState {
@@ -286,32 +264,37 @@ impl OverlayManager {
     }
 
     pub async fn reconcile(&mut self) {
-        self.reconcile_overlay_frame().await;
+        self.reconcile_overlay_frame();
         self.reconcile_overlay_next().await;
-        self.reconcile_screen_iphone().await;
+        self.reconcile_screen_iphone();
     }
 
     pub fn force_keyframe(&mut self) {
         if let Some(iphone) = self.iphone_peer.as_ref() {
             iphone.request_keyframe();
-        } else if let Some(a) = self.lazy_screen.as_mut()
-            && self.overlay_current.is_some()
-            && let Some(mut last) = self.overlay_last_keyframe.clone()
-        {
+        } else if self.overlay_current.is_some() {
             warn!("Force keyframe: overlay frame");
-            self.next_overlay_repeat = deadline_after(OVERLAY_REPEAT);
-            last.pts = (Instant::now() + Duration::from_millis(75)).into();
-            let _ = a.push_frame(last.clone()).now_or_never();
+            self.send_overlay_keyframe();
         }
     }
 }
 
 impl EventSleeper for OverlayManager {
     async fn sleep(&mut self) -> Option<EventToken> {
+        let car = match self.overlay_current {
+            None => self.lazy_screen.as_mut().map(|screen| screen.as_mut()),
+            Some(_) => None,
+        };
+        let mut forwarder = FrameForwarder {
+            iphone: self.iphone_screen_rx.as_mut(),
+            car,
+            display: ForwardedDisplay::Main,
+        };
+
         event_select!(
             self.policy,
             self.overlay_render_queue,
-            self.iphone_screen_rx,
+            forwarder,
             self.next_overlay_repeat,
             deadline(Instant::now() + Duration::from_millis(200))
         )

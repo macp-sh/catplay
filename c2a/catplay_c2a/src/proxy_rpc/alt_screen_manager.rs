@@ -1,7 +1,7 @@
-use super::proxy_screen::ScreenProxyOp;
+use super::proxy_screen::{ForwardedDisplay, FrameForwarder, ScreenProxyOp};
 use catplay_carplay::{
     carplay_tx::TeardownGuard,
-    screen::tx::{ScreenTransmitError, ScreenTransmitProxy, ScreenTransmitSink},
+    screen::tx::{ScreenTransmitProxy, ScreenTransmitSink},
     video::EncodedVideoFrame,
 };
 use catplay_util::{EventSleeper, EventToken, event_select, mpsc, oneshot};
@@ -68,7 +68,7 @@ impl AltScreenManager {
                         warn!("Repeating iPhone alt screen keyframe received during SETUP");
                         keyframe.pts = (Instant::now() + Duration::from_millis(75)).into();
 
-                        if let Err((err, _frame)) = screen.push_frame(keyframe).await {
+                        if let Err((err, _frame)) = screen.try_push_frame(keyframe) {
                             warn!("Sink rejected iPhone alt screen keyframe?: {err}");
                         }
                     }
@@ -83,30 +83,22 @@ impl AltScreenManager {
             }
         }
 
-        let op = self.iphone_screen_rx.as_mut().and_then(|rx| rx.take())?;
+        let forwarding = self.car_screen.is_some();
+        let op = self
+            .iphone_screen_rx
+            .as_mut()
+            .and_then(|rx| match rx.peek() {
+                // [FrameForwarder] takes it
+                Some(op) if op.is_frame() && forwarding => None,
+                _ => rx.take(),
+            })?;
 
         match op {
-            ScreenProxyOp::IphoneFrame { frame, handle, consumed } => {
-                match self.car_screen.as_mut() {
-                    None if frame.is_known_keyframe() => {
-                        debug!("Holding iPhone alt screen keyframe until car alt screen is ready");
-                        self.pending_keyframe.replace(frame);
-                    }
-                    None => debug!("Dropping iPhone alt screen frame, no car alt screen (yet)"),
-                    Some(car_screen) => match car_screen.push_frame(frame).await {
-                        Err((ScreenTransmitError::NeedsKeyframe, _frame)) => {
-                            warn!("Dropping iPhone alt screen delta frame, requesting a keyframe ASAP");
-                            match self.uuid.as_deref() {
-                                Some(uuid) => handle.request_display_keyframe(uuid),
-                                None => warn!("Cannot request alt screen keyframe without display UUID"),
-                            }
-                        }
-                        Err((err, _frame)) => warn!("Sink rejected iPhone alt screen frame?: {err}"),
-                        Ok(()) => {}
-                    },
-                }
-                let _ = consumed.send(());
+            ScreenProxyOp::IphoneFrame { frame, .. } if frame.is_known_keyframe() => {
+                debug!("Holding iPhone alt screen keyframe until car alt screen is ready");
+                self.pending_keyframe.replace(frame);
             }
+            ScreenProxyOp::IphoneFrame { .. } => debug!("Dropping iPhone alt screen frame, no car alt screen (yet)"),
             ScreenProxyOp::IphoneStreamFinish => {
                 info!("iPhone has finished its alt screen stream");
                 self.iphone_screen_rx.take();
@@ -121,7 +113,15 @@ impl AltScreenManager {
 
 impl EventSleeper for AltScreenManager {
     async fn sleep(&mut self) -> Option<EventToken> {
-        event_select!(self.iphone_screen_rx, self.pending_setup)
+        let mut forwarder = FrameForwarder {
+            iphone: self.iphone_screen_rx.as_mut(),
+            car: self.car_screen.as_mut().map(|screen| screen.as_mut()),
+            display: ForwardedDisplay::Alt {
+                uuid: self.uuid.as_deref(),
+            },
+        };
+
+        event_select!(forwarder, self.pending_setup)
     }
 }
 
@@ -139,14 +139,7 @@ mod tests {
 
     /// Car stream that sets `torn_down` once it is dropped, which is what triggers the TEARDOWN towards the car.
     fn car_screen(torn_down: &Arc<AtomicBool>) -> TeardownGuard<ScreenTransmitProxy> {
-        let proxy = ScreenTransmitProxy::new(
-            Duration::ZERO,
-            Default::default(),
-            Default::default(),
-            Notify::new(),
-            Notify::new(),
-            1,
-        );
+        let proxy = ScreenTransmitProxy::new(Duration::ZERO, Default::default(), Notify::new(), Notify::new(), 1);
         let torn_down = torn_down.clone();
         TeardownGuard::new(proxy, move || torn_down.store(true, Ordering::SeqCst))
     }

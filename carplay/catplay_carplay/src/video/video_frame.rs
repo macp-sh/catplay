@@ -1,9 +1,20 @@
 use bytes::BytesMut;
-use std::os::fd::OwnedFd;
+use std::{os::fd::OwnedFd, sync::Arc};
 
 #[allow(unused)]
 use crate::screen::ScreenFrame;
-use crate::video::{AvccConfigExtended, NalChunk, Pts};
+use crate::video::{AnnexBConverter, AvccConfigExtended, NalChunk, NalError, Pts};
+
+/// How the NAL units in [EncodedVideoFrame::data] are told apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NalFraming {
+    /// A 4-byte start code before each NAL unit
+    #[default]
+    AnnexB,
+    /// AVCC/HVCC: the size of each NAL unit in `nal_size_len` bytes before it
+    LengthPrefixed { nal_size_len: usize },
+}
+
 /// Represents incoming H264/HEVC video frame.
 #[derive(Debug, Clone)]
 pub struct EncodedVideoFrame {
@@ -13,10 +24,12 @@ pub struct EncodedVideoFrame {
     pub width: u32,
     /// Height as described by last VideoConfig opcode
     pub height: u32,
-    /// Annex-B encoded (or in special cases - AVCC/HEVC encoded) H264/HEVC data that are _expected_ to produce 1 full frame
+    /// H264/HEVC data that are _expected_ to produce 1 full frame, framed as described by [Self::framing]
     pub data: BytesMut,
+    /// Always Annex-B, unless the frame went to a sink that [accepts length prefixes](crate::screen::rx::ScreenReceiverSink::accepts_length_prefixed)
+    pub framing: NalFraming,
     /// Optional copy of [AvccConfigExtended] relevant to this frame
-    pub config: Option<AvccConfigExtended>,
+    pub config: Option<Arc<AvccConfigExtended>>,
     /// Optional list of offsets where NAL segments really start, without AnnexB/AVCC header (if such analysis was performed).
     ///
     /// Can be used to inspect the packet before passing it to decoder.
@@ -55,6 +68,17 @@ pub struct DmaBufFrame {
 impl EncodedVideoFrame {
     pub fn is_known_keyframe(&self) -> bool {
         self.is_keyframe == Some(true)
+    }
+
+    /// Converts the data to Annex-B, unless it already is.
+    pub fn into_annexb(mut self) -> Result<Self, NalError> {
+        if let NalFraming::LengthPrefixed { nal_size_len } = self.framing {
+            let mut converter = AnnexBConverter::with_cache(nal_size_len, self.nal_offsets.take().unwrap_or_default());
+            self.data = converter.convert(&mut self.data, false)?;
+            self.nal_offsets = Some(converter.offsets_cache);
+            self.framing = NalFraming::AnnexB;
+        }
+        Ok(self)
     }
 }
 

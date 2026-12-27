@@ -32,7 +32,7 @@ pub trait ScreenTransmitSink: Send + 'static {
     /// Checks if the transmit buffer is full at the time of call (`self.queue_len() >= self.queue_max()`).
     fn is_full(&self) -> bool;
 
-    // Checks if the connection was closed by remote.
+    /// Checks if the connection was closed by remote.
     fn is_closed(&self) -> bool;
 
     /// Checks if the stream requires a keyframe (usually true only before first frame is pushed).
@@ -43,12 +43,13 @@ pub trait ScreenTransmitSink: Send + 'static {
     /// This will always need to happen before first frame.
     fn push_avcc_config(&mut self, _config: AvccConfigExtended) -> Result<(), ScreenTransmitError>;
 
+    /// Like [Self::push_frame], but gives the frame back with [ScreenTransmitError::QueueOverflow] instead of waiting for a slot.
+    fn try_push_frame(&mut self, frame: EncodedVideoFrame) -> Result<(), (ScreenTransmitError, EncodedVideoFrame)>;
+
     /// Adds a frame to transmit buffer and wakes up TCP transmit task.
     ///
     /// If the transmit queue is overflowing, because remote failed to keep up(Wi-Fi disruptions; lagging HU), this `Future` will pause until a slot
     /// in the queue is available.
-    ///
-    /// If you don't want to wait, you can poll the returned future only once, any non-ready status signifies queue overflow.
     ///
     /// If the channel is closed while waiting for a slot, this method will unpause with [ScreenTransmitError]=Closed.
     ///

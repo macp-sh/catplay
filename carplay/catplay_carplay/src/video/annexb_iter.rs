@@ -1,4 +1,4 @@
-use std::vec;
+use std::slice;
 
 use crate::video::{NalChunk, NalError};
 
@@ -9,7 +9,7 @@ pub enum AnnexBIter<'a> {
     /// Cached offsets which can speed up conversion from AnnexB to AVCC/HVCC
     Cached {
         src: &'a [u8],
-        chunks: vec::IntoIter<NalChunk>,
+        chunks: slice::Iter<'a, NalChunk>,
         prev_end: usize,
         cached_kind: AnnexBCacheVerifyKind,
     },
@@ -26,10 +26,10 @@ pub enum AnnexBCacheVerifyKind {
 }
 
 impl<'a> AnnexBIter<'a> {
-    pub fn cached(src: &'a [u8], chunks: vec::IntoIter<NalChunk>, cached_kind: AnnexBCacheVerifyKind) -> Self {
+    pub fn cached(src: &'a [u8], chunks: &'a [NalChunk], cached_kind: AnnexBCacheVerifyKind) -> Self {
         Self::Cached {
             src,
-            chunks,
+            chunks: chunks.iter(),
             prev_end: 0,
             cached_kind,
         }
@@ -59,7 +59,7 @@ impl Iterator for AnnexBIter<'_> {
                 prev_end,
                 cached_kind,
             } => {
-                let chunk = chunks.next()?;
+                let chunk = *chunks.next()?;
                 let Ok((_payload_start, payload_end)) = chunk_payload_bounds(src, &chunk) else {
                     return Some(Err(NalError::Param));
                 };

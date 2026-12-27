@@ -1,4 +1,7 @@
-use std::time::{Duration, Instant};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use async_trait::async_trait;
 use catplay_tokio::{CItem, TcpSession, TcpSink};
@@ -20,7 +23,7 @@ pub struct ScreenReceiverSession {
     clock: MediaClockBox,
     sink: ScreenReceiverSinkBox,
     video_latency: Duration,
-    config: Option<AvccConfigExtended>,
+    config: Option<Arc<AvccConfigExtended>>,
     prev_frame: Option<Instant>,
     start: Instant,
     negative_ahead_frames: u32,
@@ -81,10 +84,14 @@ impl TcpSession for ScreenReceiverSession {
                     warn!("Received video frame before media clock was synchronized! Using pts = Instant::now()");
                 }
 
-                let frame = msg
-                    .video_decode(config, self.clock.as_ref())
-                    .map_err(|e| RtspError::ProtocolViolationString(format!("failed to scan NAL offsets in VideoFrame: {e:?}")))?
+                let invalid = |e| RtspError::ProtocolViolationString(format!("failed to scan NAL offsets in VideoFrame: {e:?}"));
+                let mut frame = msg
+                    .video_decode_raw(config, self.clock.as_ref())
+                    .map_err(invalid)?
                     .ok_or(RtspError::Empty)?;
+                if !self.sink.accepts_length_prefixed() {
+                    frame = frame.into_annexb().map_err(invalid)?;
+                }
 
                 let pts_decoded = frame.pts.decode();
                 let display_ticks = frame.pts.0;
@@ -140,7 +147,7 @@ impl TcpSession for ScreenReceiverSession {
                 debug!("Received VideoConfig: {config:?}");
 
                 self.sink.set_avcc_config(config.clone()).await?;
-                self.config.replace(config);
+                self.config.replace(Arc::new(config));
             }
 
             ScreenOpCode::KeepAlive | ScreenOpCode::KeepAliveWithBody => {

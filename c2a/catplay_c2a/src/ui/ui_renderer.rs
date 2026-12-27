@@ -1,11 +1,12 @@
 use std::{
     path::PathBuf,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
 use bytes::BytesMut;
 use catplay_cache::{KeyframeCacheEntry, KeyframeCacheFile, KeyframeCacheFileError, KeyframeCacheKey};
-use catplay_carplay::video::{AvccConfig, AvccConfigExtended, EncodedVideoFrame, NalChunk, Pts};
+use catplay_carplay::video::{AvccConfig, AvccConfigExtended, EncodedVideoFrame, NalChunk, NalFraming, Pts};
 use catplay_fb::{Canvas, RenderError, Renderer};
 use catplay_intra::{IntraEncoder, IntraError};
 use catplay_tracing_macro::trace_time;
@@ -105,7 +106,8 @@ impl UiRenderer {
             width: self.width as _,
             height: self.height as _,
             data: BytesMut::from(entry.keyframe.as_slice()),
-            config: Some(AvccConfigExtended {
+            framing: NalFraming::AnnexB,
+            config: Some(Arc::new(AvccConfigExtended {
                 hevc: false,
                 avcc: AvccConfig {
                     nal_size_len: 4,
@@ -116,7 +118,7 @@ impl UiRenderer {
                 height: self.height as _,
                 respect_timestamps: true,
                 view_area: [[0; 8]; 2],
-            }),
+            })),
             nal_offsets: Some(vec![NalChunk {
                 prefix_start: 0,
                 prefix_len: 4,
@@ -201,7 +203,8 @@ impl UiRenderer {
             width: self.width as _,
             height: self.height as _,
             data: frame,
-            config: Some(AvccConfigExtended {
+            framing: NalFraming::AnnexB,
+            config: Some(Arc::new(AvccConfigExtended {
                 hevc: false,
                 avcc: config,
                 video_latency: Duration::ZERO, // Ignored
@@ -209,7 +212,7 @@ impl UiRenderer {
                 height: self.height as _,
                 respect_timestamps: true,
                 view_area: [[0; 8]; 2],
-            }),
+            })),
             nal_offsets: Some(vec![NalChunk {
                 prefix_start: 0,
                 prefix_len: 4,

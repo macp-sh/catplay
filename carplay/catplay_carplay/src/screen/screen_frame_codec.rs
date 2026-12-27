@@ -1248,7 +1248,7 @@ mod tests {
         assert_eq!(decoded_video.width, config.width);
         assert_eq!(decoded_video.height, config.height);
         assert_eq!(decoded_video.data, annexb);
-        assert_eq!(decoded_video.config.as_ref(), Some(&config));
+        assert_eq!(decoded_video.config.as_deref(), Some(&config));
         assert_eq!(decoded_video.is_keyframe, Some(true));
     }
 }

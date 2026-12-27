@@ -1,3 +1,5 @@
+use std::mem;
+
 use bytes::BytesMut;
 
 use crate::video::{AnnexBBuilder, AnnexBCacheVerifyKind, AnnexBIter, NalChunk, NalError};
@@ -49,43 +51,35 @@ impl AnnexBConverter {
     }
 
     fn convert_annexb_to_length_prefixed(&mut self, src: &mut BytesMut) -> Result<BytesMut, NalError> {
-        let chunks = self
-            .annexb_chunks_iter(src)
-            .collect::<Result<Vec<_>, _>>()?;
+        let chunks = self.take_chunks(src, false)?;
         let (out, out_chunks) = AnnexBBuilder::rebuild_from_chunks(src, chunks, true, self.nal_size_len)?;
         self.offsets_cache = out_chunks;
         Ok(out)
     }
 
     fn convert_length_prefixed_to_annexb(&mut self, src: &mut BytesMut) -> Result<BytesMut, NalError> {
-        let chunks = self
-            .length_prefixed_chunks_iter(src)
-            .collect::<Result<Vec<_>, _>>()?;
+        let chunks = self.take_chunks(src, true)?;
         let (out, out_chunks) = AnnexBBuilder::rebuild_from_chunks(src, chunks, false, self.nal_size_len)?;
         self.offsets_cache = out_chunks;
         Ok(out)
     }
 
-    fn annexb_chunks_iter<'a>(&'a self, src: &'a [u8]) -> AnnexBIter<'a> {
+    /// Returns the cached offsets if they match `src`, or scans for them if there are none.
+    fn take_chunks(&mut self, src: &[u8], length_prefixed: bool) -> Result<Vec<NalChunk>, NalError> {
         if self.offsets_cache.is_empty() {
-            AnnexBIter::annexb(src)
-        } else {
-            AnnexBIter::cached(src, self.offsets_cache.clone().into_iter(), AnnexBCacheVerifyKind::AnnexB)
+            return Self::scan_only(src, self.nal_size_len, length_prefixed);
         }
-    }
 
-    fn length_prefixed_chunks_iter<'a>(&'a self, src: &'a [u8]) -> AnnexBIter<'a> {
-        if self.offsets_cache.is_empty() {
-            AnnexBIter::length_prefixed(src, self.nal_size_len)
-        } else {
-            AnnexBIter::cached(
-                src,
-                self.offsets_cache.clone().into_iter(),
-                AnnexBCacheVerifyKind::LengthPrefixed {
-                    nal_size_len: self.nal_size_len,
-                },
-            )
+        let kind = match length_prefixed {
+            true => AnnexBCacheVerifyKind::LengthPrefixed {
+                nal_size_len: self.nal_size_len,
+            },
+            false => AnnexBCacheVerifyKind::AnnexB,
+        };
+        for chunk in AnnexBIter::cached(src, &self.offsets_cache, kind) {
+            chunk?;
         }
+        Ok(mem::take(&mut self.offsets_cache))
     }
 }
 

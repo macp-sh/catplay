@@ -105,24 +105,16 @@ impl AnnexBBuilder {
 
         // Fast path: both source and target use 4-byte prefixes.
         if nal_size_len == 4 && chunks.iter().all(|c| c.prefix_len == 4) {
-            let mut out_chunks = Vec::with_capacity(chunks.len());
-
-            for chunk in chunks {
+            for chunk in &chunks {
                 let prefix_end = chunk.prefix_start + 4;
                 if to_length_prefixed {
                     src[chunk.prefix_start..prefix_end].copy_from_slice(&(chunk.data_size as u32).to_be_bytes());
                 } else {
                     src[chunk.prefix_start..prefix_end].copy_from_slice(&START_CODE);
                 }
-
-                out_chunks.push(NalChunk {
-                    prefix_start: chunk.prefix_start,
-                    prefix_len: 4,
-                    data_size: chunk.data_size,
-                });
             }
 
-            return Ok((src.split(), out_chunks));
+            return Ok((src.split(), chunks));
         }
 
         // Slow path: rebuild from scratch
