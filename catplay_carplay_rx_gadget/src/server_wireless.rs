@@ -53,6 +53,8 @@ pub struct CarPlayWirelessGadget<T: AirPlayReceiverSink> {
     // BT "last-connect" cache file
     bt_last_connect_cache_file: Option<String>,
     bt_last_connect_cache_loaded: bool,
+    /// What the cache file is known to contain
+    bt_last_connect_cached: Option<MacAddr6>,
 
     burst_wakeups: bool,
 }
@@ -97,6 +99,7 @@ impl<T: AirPlayReceiverSink> CarPlayWirelessGadget<T> {
                 last_mac: None,
                 bt_last_connect_cache_file: bt_last_connect_cache_file.map(|p| p.into()),
                 bt_last_connect_cache_loaded: false,
+                bt_last_connect_cached: None,
                 burst_wakeups: false,
             },
             Ok(LocalState::Initial),
@@ -169,6 +172,7 @@ impl<T: AirPlayReceiverSink> CarPlayWirelessGadget<T> {
     pub fn set_bt_last_connect_cache_file(&mut self, file: impl Into<String>) {
         self.bt_last_connect_cache_file.replace(file.into());
         self.bt_last_connect_cache_loaded = false;
+        self.bt_last_connect_cached = None;
     }
 
     fn load_bt_last_connect(&mut self) {
@@ -189,6 +193,7 @@ impl<T: AirPlayReceiverSink> CarPlayWirelessGadget<T> {
         match current.trim().parse::<MacAddr6>() {
             Ok(mac) => {
                 self.last_bt_peer.replace(mac);
+                self.bt_last_connect_cached.replace(mac);
             }
             Err(err) => {
                 warn!("Failed to parse Bluetooth last-connect cache file {file}: {err:?}");
@@ -197,21 +202,23 @@ impl<T: AirPlayReceiverSink> CarPlayWirelessGadget<T> {
     }
 
     fn sync_bt_last_connect(&mut self) {
-        let last_connect = self.get_bt_last_connect();
-        if let Some(file) = self.bt_last_connect_cache_file.as_ref() {
-            let Some(last_connect) = last_connect else {
-                return;
-            };
+        if let Some(last_connect) = self.get_bt_last_connect() {
+            self.cache_bt_last_connect(last_connect);
+        }
+    }
 
-            let mac = last_connect.to_string();
-            if fs::read_to_string(file).is_ok_and(|current| current.trim() == mac) {
-                return;
-            }
+    /// Called on every wakeup, so it only touches the file when the address changes.
+    fn cache_bt_last_connect(&mut self, mac: MacAddr6) {
+        let Some(file) = self.bt_last_connect_cache_file.as_ref() else {
+            return;
+        };
+        if self.bt_last_connect_cached == Some(mac) {
+            return;
+        }
 
-            let content = format!("{mac}\n");
-            if let Err(err) = fs::write(file, content) {
-                warn!("Failed to sync Bluetooth last-connect cache file {file}: {err:?}");
-            }
+        match fs::write(file, format!("{mac}\n")) {
+            Ok(()) => self.bt_last_connect_cached = Some(mac),
+            Err(err) => warn!("Failed to sync Bluetooth last-connect cache file {file}: {err:?}"),
         }
     }
 
@@ -563,5 +570,70 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use catplay_carplay::rtsp_frame::RtspError;
+    use catplay_hap::HomekitStorageFile;
+    use catplay_util::EventReconciler;
+
+    struct Sink;
+
+    impl AsyncShutdown for Sink {}
+    impl EventSleeper for Sink {}
+    impl EventReconciler for Sink {
+        type Error = RtspError;
+    }
+    impl AirPlayReceiverSink for Sink {}
+
+    fn gadget(file: &str) -> Reconciler<CarPlayWirelessGadget<Sink>> {
+        CarPlayWirelessGadget::new(
+            HomekitStorageFile::memory(),
+            None,
+            AirPlayServerShared::new(),
+            "test",
+            "hci0",
+            "wlan0",
+            "test",
+            None,
+            true,
+            None,
+            Some(file),
+            || Sink,
+        )
+    }
+
+    #[tokio::test]
+    async fn bt_cache_file_is_only_touched_when_the_address_changes() {
+        let path = std::env::temp_dir().join(format!("catplay-bt-cache-{}", std::process::id()));
+        let file = path.to_str().unwrap();
+        let (first, second) = (MacAddr6::new(1, 2, 3, 4, 5, 6), MacAddr6::new(6, 5, 4, 3, 2, 1));
+        fs::write(&path, format!("{first}\n")).unwrap();
+
+        let mut gadget = gadget(file);
+        let gadget = gadget.child_mut();
+        gadget.load_bt_last_connect();
+        assert_eq!(gadget.last_bt_peer, Some(first));
+
+        // Neither read nor written again while the address stays the same
+        fs::write(&path, "untouched").unwrap();
+        gadget.cache_bt_last_connect(first);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "untouched");
+
+        gadget.cache_bt_last_connect(second);
+        assert_eq!(fs::read_to_string(&path).unwrap(), format!("{second}\n"));
+        fs::write(&path, "untouched").unwrap();
+        gadget.cache_bt_last_connect(second);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "untouched");
+
+        // A write that failed is tried again
+        gadget.set_bt_last_connect_cache_file("/nonexistent/cache");
+        gadget.cache_bt_last_connect(second);
+        assert_eq!(gadget.bt_last_connect_cached, None);
+
+        fs::remove_file(path).unwrap();
     }
 }
