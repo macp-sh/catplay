@@ -9,7 +9,9 @@ use log::warn;
 const PATH: &str = "/run/catplay.status";
 
 /// Counts instead of flags: on a reconnect the new session can start before the old one is dropped.
-static CONNECTED: Mutex<[usize; 2]> = Mutex::new([0; 2]);
+static CONNECTED: Connected = Mutex::new([0; 2]);
+
+type Connected = Mutex<[usize; 2]>;
 
 #[derive(Clone, Copy)]
 pub enum Peer {
@@ -18,28 +20,35 @@ pub enum Peer {
 }
 
 /// The peer counts as connected for as long as this exists.
-pub struct ConnectedGuard(Peer);
+pub struct ConnectedGuard {
+    peer: Peer,
+    connected: &'static Connected,
+}
 
 impl ConnectedGuard {
     pub fn new(peer: Peer) -> Self {
-        update(|connected| connected[peer as usize] += 1);
-        Self(peer)
+        Self::counted_in(&CONNECTED, peer)
+    }
+
+    fn counted_in(connected: &'static Connected, peer: Peer) -> Self {
+        update(connected, |connected| connected[peer as usize] += 1);
+        Self { peer, connected }
     }
 }
 
 impl Drop for ConnectedGuard {
     fn drop(&mut self) {
-        update(|connected| connected[self.0 as usize] -= 1);
+        update(self.connected, |connected| connected[self.peer as usize] -= 1);
     }
 }
 
 /// Reports that CarPlay is running, with nothing connected yet.
 pub fn publish() {
-    update(|_| {});
+    update(&CONNECTED, |_| {});
 }
 
-fn update(change: impl FnOnce(&mut [usize; 2])) {
-    let mut connected = CONNECTED.lock().unwrap();
+fn update(connected: &Connected, change: impl FnOnce(&mut [usize; 2])) {
+    let mut connected = connected.lock().unwrap();
     change(&mut connected);
     if let Err(err) = write(&render(process::id(), &connected)) {
         warn!("Failed to update {PATH}: {err}");
@@ -68,8 +77,11 @@ mod tests {
 
     #[test]
     fn overlapping_sessions_stay_connected() {
-        let old = ConnectedGuard::new(Peer::Car);
-        let new = ConnectedGuard::new(Peer::Car);
+        // Other tests start sessions of their own meanwhile
+        static CONNECTED: Connected = Mutex::new([0; 2]);
+
+        let old = ConnectedGuard::counted_in(&CONNECTED, Peer::Car);
+        let new = ConnectedGuard::counted_in(&CONNECTED, Peer::Car);
         drop(old);
         assert_eq!(CONNECTED.lock().unwrap()[Peer::Car as usize], 1);
         drop(new);

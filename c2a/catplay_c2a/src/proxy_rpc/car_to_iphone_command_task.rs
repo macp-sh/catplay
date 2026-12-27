@@ -13,6 +13,9 @@ use catplay_carplay::{
 };
 use log::{error, info};
 
+use super::CarManager;
+
+/// Forwards one car command. If dropped before the iPhone has responded, the car still gets an answer.
 pub(super) struct CarToIphoneCommandTask {
     phone: AirPlayReceiverHandleRef,
     cmd: Option<CommandPending>,
@@ -55,6 +58,14 @@ impl CarToIphoneCommandTask {
             cmd: self.cmd.take().expect("command pending was already taken"),
             command: self.command.take().expect("command was already taken"),
             response,
+        }
+    }
+}
+
+impl Drop for CarToIphoneCommandTask {
+    fn drop(&mut self) {
+        if let Some(mut cmd) = self.cmd.take() {
+            CarManager::recover_inflight(&mut cmd);
         }
     }
 }

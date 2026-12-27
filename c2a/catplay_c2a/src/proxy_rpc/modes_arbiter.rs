@@ -187,6 +187,14 @@ impl ModesArbiter {
         self.drain_pending_peer_modes_changed_if_idle();
     }
 
+    /// The oldest inflight request got no usable response, so there is nothing to accept.
+    pub fn on_peer_change_modes_failed(&mut self) {
+        if let Some(request) = self.inflight_peer_change_modes.pop_front() {
+            warn!("Peer did not answer ChangeModes request: {request:?}");
+        }
+        self.drain_pending_peer_modes_changed_if_idle();
+    }
+
     fn apply_peer_modes(&mut self, modes: &ModesChanged, accepted_request: Option<&ChangeModes>) {
         let mut next = self.modes;
 
@@ -530,5 +538,49 @@ mod tests {
         assert_eq!(arbiter.modes.main_audio.state(), ResourceState::AccessoryHas);
         assert_eq!(arbiter.modes.main_audio.take_constraint(), ResourceConstraint::Never);
         assert_eq!(arbiter.modes.main_audio.borrow_constraint(), ResourceConstraint::UserInitiated);
+    }
+
+    #[test]
+    fn failed_change_modes_does_not_hold_back_later_modes() {
+        let mut arbiter = ModesArbiter::new(&car_takes_screen_allowing_user_initiated_take());
+        let never = ChangeModes {
+            resources: vec![Resource::take(
+                ResourceID::MainAudio,
+                ResourceTransferPriority::UserInitiated,
+                ResourceConstraint::Never,
+                ResourceConstraint::Never,
+            )],
+            ..car_takes_screen_allowing_user_initiated_take()
+        };
+        let accessory_has_audio = ModesChanged {
+            app_states: vec![],
+            resources: vec![ResourceChanged {
+                resource_id: ResourceID::MainAudio,
+                entity: EntityEnum::Accessory,
+                permanent_entity: EntityEnum::Accessory,
+            }],
+            reason_str: "iPhone gave up audio".into(),
+        };
+
+        arbiter.on_peer_change_modes_start(&never);
+        arbiter.on_peer_modes_changed(&accessory_has_audio);
+        assert_ne!(arbiter.modes.main_audio.state(), ResourceState::AccessoryHas);
+
+        arbiter.on_peer_change_modes_failed();
+        assert_eq!(arbiter.modes.main_audio.state(), ResourceState::AccessoryHas);
+        // The failed request must not count as accepted
+        assert_ne!(arbiter.modes.main_audio.take_constraint(), ResourceConstraint::Never);
+
+        // Later modes are applied at once again
+        let controller_has_audio = ModesChanged {
+            resources: vec![ResourceChanged {
+                resource_id: ResourceID::MainAudio,
+                entity: EntityEnum::Controller,
+                permanent_entity: EntityEnum::Controller,
+            }],
+            ..accessory_has_audio
+        };
+        arbiter.on_peer_modes_changed(&controller_has_audio);
+        assert_eq!(arbiter.modes.main_audio.state(), ResourceState::ControllerHas);
     }
 }

@@ -26,7 +26,9 @@ use std::{
 use crate::{
     audiov2::AudioProxyUtil,
     proxy_rpc::{
-        AltScreenManager, ModesArbiter, TxAdapterOp, car_to_iphone_command_task::CarToIphoneCommandTask, hid_forwarder::HidForwarder,
+        AltScreenManager, ModesArbiter, TxAdapterOp,
+        car_to_iphone_command_task::{CarToIphoneCommandTask, CarToIphoneCommandTaskOutput},
+        hid_forwarder::HidForwarder,
         overlay_manager::OverlayManager,
     },
     session_status::{ConnectedGuard, Peer},
@@ -60,7 +62,6 @@ pub struct CarManager {
     tx_queue: VecDeque<BoxFuture<'static, RtspResult<()>>>,
     pending_screen_setup: Option<oneshot::Receiver<TeardownGuard<ScreenTransmitProxy>>>,
 
-    error: Option<CarManagerError>,
     proxy_rx: mpsc::UnboundedReceiver<TxAdapterOp>,
     _connected: ConnectedGuard,
 }
@@ -75,8 +76,6 @@ struct IphonePeer {
 enum CarManagerError {
     #[error("iPhone did not respond to command {0}, violating TX session sanity")]
     IphoneCommandTimeout(CommandType),
-    #[error("iPhone disconnected while command proxies were inflight")]
-    IphoneDisconnectedDuringProxy,
 
     #[error("Car failed to respond to RTSP command: {0}")]
     CarFailedToRespond(RtspError),
@@ -120,7 +119,6 @@ impl CarManager {
             night_mode: *info.night_mode.clone().unwrap_or_default(),
             modes: ModesArbiter::new(&info.modes),
             initial_screen_steal_attempted: false,
-            error: None,
             pending_screen_setup: Default::default(),
             car_state: car,
             proxy_rx,
@@ -149,6 +147,7 @@ impl CarManager {
             | CommandType::RequestUI
             | CommandType::SetNightMode
             | CommandType::SetLimitedUI
+            | CommandType::ChangeMapZoomLevel
             | CommandType::HidSendReport => {
                 warn!("Recovering inflight {} by returning 200 OK", cmd.command().get_type());
                 cmd.respond_ok();
@@ -221,10 +220,6 @@ impl CarManager {
             return Err(err)?;
         }
 
-        if let Some(err) = self.error.clone() {
-            return Err(err)?;
-        }
-
         if let Some(tx_current) = self.tx_current.as_mut()
             && let Some(Err(err)) = tx_current.as_ref()
         {
@@ -243,25 +238,9 @@ impl CarManager {
         }
 
         if let Some(peer) = self.iphone_peer.as_mut()
-            && let Some(mut completed) = peer.car_to_iphone_proxy.take()
+            && let Some(completed) = peer.car_to_iphone_proxy.take()
         {
-            if !completed.cmd.is_complete() {
-                warn!(
-                    "Recovering car command {:?} after iPhone proxy ended without response",
-                    completed.command
-                );
-                Self::recover_inflight(&mut completed.cmd);
-
-                // TODO: if recover_inflight did nothing, throw sanity error here
-            } else if let Command::ChangeModes(ref _v) = completed.command
-                && let Some(resp) = completed.response
-                && let Ok(p) = resp.get_plist()
-            {
-                // TODO: if command completed without response, there probably should be a seperate path
-                // that clears FIFO state
-                warn!("FIFO on_peer_change_modes_end {p:?}");
-                self.modes.on_peer_change_modes_end(&p);
-            }
+            self.finish_car_command(completed);
         }
 
         if let Some(hid) = self.hid.as_mut() {
@@ -293,6 +272,28 @@ impl CarManager {
         }
 
         Ok(())
+    }
+
+    fn finish_car_command(&mut self, mut completed: CarToIphoneCommandTaskOutput) {
+        if let Command::ChangeModes(_) = completed.command {
+            match completed.response.and_then(|resp| resp.get_plist().ok()) {
+                Some(p) => {
+                    warn!("FIFO on_peer_change_modes_end {p:?}");
+                    self.modes.on_peer_change_modes_end(&p);
+                }
+                None => self.modes.on_peer_change_modes_failed(),
+            }
+        }
+
+        if !completed.cmd.is_complete() {
+            warn!(
+                "Recovering car command {:?} after iPhone proxy ended without response",
+                completed.command
+            );
+            Self::recover_inflight(&mut completed.cmd);
+
+            // TODO: if recover_inflight did nothing, throw sanity error here
+        }
     }
 
     pub fn flush_modes(&mut self) {
@@ -388,12 +389,6 @@ impl CarManager {
         );
     }
 
-    fn sanity_error(&mut self, error: CarManagerError) {
-        if self.error.is_none() {
-            self.error.replace(error);
-        }
-    }
-
     pub fn dispatch_tx_op(&mut self, op: TxAdapterOp) {
         match op {
             TxAdapterOp::IphoneConnected { handle } => {
@@ -477,14 +472,12 @@ impl CarManager {
     pub fn on_peer_disconnect(&mut self) {
         debug!("iPhone gone?");
         self.hid.take();
-        if let Some(peer) = self.iphone_peer.take() {
-            // If iPhone happened to disconnect while we were proxying commands
-            // treat this as a hard sanity error
-            if !peer.car_to_iphone_proxy.is_empty() {
-                // TODO: this should use recover_inflight
-                // but for now there's no API to deconstruct FuturesOrdered into parts to access the tasks
-                self.sanity_error(CarManagerError::IphoneDisconnectedDuringProxy);
+        if let Some(mut peer) = self.iphone_peer.take() {
+            if let Some(completed) = peer.car_to_iphone_proxy.take() {
+                self.finish_car_command(completed);
             }
+            // Answers the commands that are still waiting for this iPhone, so the car's session goes on without it
+            drop(peer);
             warn!("modes.on_peer_disconnect()");
             self.modes.on_peer_disconnect();
         }

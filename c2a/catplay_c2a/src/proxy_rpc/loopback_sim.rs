@@ -26,10 +26,17 @@ use catplay_carplay::{
     carplay_tx::{AirPlayTransmitter, AirPlayTransmitterBootstrap, AirPlayTransmitterProxy, AirPlayTransmitterProxyRef, TeardownGuard},
     cipher::AirPlayStreamEncryption,
     clock::{MediaClockSession, TimingClient},
-    modes::{ChangeModes, InitialPermanentEntity, Resource, ResourceID},
-    msg::{AudioFormat, AudioType, Command, CommandHidSendReport, Display, HidDevice, InfoMessageResponse, StreamDescriptionAudio, StreamType},
+    events::CommandPending,
+    modes::{
+        AirPlayModeState, ChangeModes, ChangeModesResponse, InitialPermanentEntity, Resource, ResourceConstraint, ResourceID,
+        ResourceState, ResourceTransferPriority,
+    },
+    msg::{
+        AudioFormat, AudioType, Command, CommandHidSendReport, CommandSetNightMode, Display, HidDevice, InfoMessageResponse,
+        StreamDescriptionAudio, StreamType,
+    },
     rtp::{RtpReceiver, play::RtpSession, record::RtpSessionTx},
-    rtsp_frame::RtspResult,
+    rtsp_frame::{HttpStatus, RtspResult},
     rtsp_session::RtspReceiver,
     screen::{
         ScreenFrame, ScreenFrameCodec, ScreenFrameHeader, ScreenOpCode,
@@ -45,7 +52,7 @@ use catplay_util::{AbortOnDropHandle, AsyncShutdown, EventReconciler, EventSleep
 use macaddr::MacAddr6;
 use tokio::sync::oneshot;
 
-use super::{CarManager, CarPlayRxSession, OverlayManager, ScreenProxy, TxAdapter};
+use super::{CarManager, CarPlayRxSession, OverlayManager, ScreenProxy, TxAdapter, TxAdapterOp};
 use crate::proxy::pcm_proxy::PcmProxyPlayer;
 
 struct CountingAllocator;
@@ -100,7 +107,7 @@ const AUD: &[u8] = &[0x09, 0x10];
 const SPS: &[u8] = &[0x67, 0x64, 0x00, 0x1f, 0xac, 0x2b, 0x40, 0x28, 0x02, 0xdd];
 const PPS: &[u8] = &[0x68, 0xee, 0x3c, 0xb0];
 
-pub(super) fn config() -> AvccConfigExtended {
+pub(crate) fn config() -> AvccConfigExtended {
     let mut sps_pps = Vec::new();
     for nal in [SPS, PPS] {
         sps_pps.extend_from_slice(&[0, 0, 0, 1]);
@@ -157,7 +164,7 @@ fn screen_frame(payload: &[u8]) -> ScreenFrame {
 }
 
 /// What an iPhone's encoder hands to the transmitter.
-pub(super) fn encoded_frame(index: usize) -> EncodedVideoFrame {
+pub(crate) fn encoded_frame(index: usize) -> EncodedVideoFrame {
     let clock = MediaClockSession::new();
     let mut frame = screen_frame(&payload(index))
         .video_decode(&config(), &clock)
@@ -239,7 +246,19 @@ struct Pipeline {
 }
 
 impl Pipeline {
+    /// A pipeline that has already shown its first keyframe.
     async fn new() -> Self {
+        let mut pipeline = Self::unopened(Duration::ZERO).await;
+        // A bare IDR opens the stream even where a keyframe behind an AUD is not recognised.
+        pipeline
+            .push(screen_frame(&avcc(&[&slice(0x65, 1024)])))
+            .await;
+        pipeline.wait_captured(1).await;
+        pipeline
+    }
+
+    /// The car takes what is queued once per `car_period`, or at once if it is zero.
+    async fn unopened(car_period: Duration) -> Self {
         let handle = detached_handle();
         let (proxy, channel) = ScreenProxy::new(handle.clone());
         let (mut session, car_screen) = screen_transmit();
@@ -262,7 +281,10 @@ impl Pipeline {
             spawn(async move {
                 loop {
                     session.reconcile(&mut sink).await.unwrap();
-                    session.sleep().await;
+                    match car_period.is_zero() {
+                        true => drop(session.sleep().await),
+                        false => tokio::time::sleep(car_period).await,
+                    }
                 }
             }),
         ];
@@ -278,17 +300,11 @@ impl Pipeline {
             .await
             .unwrap();
 
-        // A bare IDR opens the stream even where a keyframe behind an AUD is not recognised.
-        let mut pipeline = Self {
+        Self {
             rx,
             captured,
             _tasks: tasks,
-        };
-        pipeline
-            .push(screen_frame(&avcc(&[&slice(0x65, 1024)])))
-            .await;
-        pipeline.wait_captured(1).await;
-        pipeline
+        }
     }
 
     async fn push(&mut self, frame: ScreenFrame) {
@@ -317,6 +333,83 @@ async fn pipeline_forwards_every_frame_unchanged() {
     let frames = pipeline.captured.frames.lock().unwrap();
     for i in 0..120 {
         assert_eq!(frames[i + 1].data, payload(i), "frame {i}");
+    }
+}
+
+#[tokio::test]
+async fn stream_opens_with_a_keyframe_behind_other_nals() {
+    let mut pipeline = Pipeline::unopened(Duration::ZERO).await;
+    for i in 0..3 {
+        pipeline.push(screen_frame(&payload(i))).await;
+    }
+    pipeline.wait_captured(3).await;
+}
+
+#[tokio::test]
+async fn slow_car_gets_every_frame_in_order() {
+    let mut pipeline = Pipeline::unopened(Duration::from_millis(20)).await;
+    pipeline
+        .push(screen_frame(&avcc(&[&slice(0x65, 1024)])))
+        .await;
+    for i in 0..100 {
+        pipeline.push(screen_frame(&payload(i))).await;
+    }
+    pipeline.wait_captured(101).await;
+
+    let frames = pipeline.captured.frames.lock().unwrap();
+    for i in 0..100 {
+        assert_eq!(frames[i + 1].data, payload(i), "frame {i}");
+    }
+}
+
+#[tokio::test]
+async fn car_resumes_with_a_keyframe_after_being_blocked() {
+    let mut pipeline = Pipeline::unopened(Duration::from_millis(700)).await;
+    pipeline
+        .push(screen_frame(&avcc(&[&slice(0x65, 1024)])))
+        .await;
+    // More than fits into the car's queue, so some are left out before it goes on.
+    for i in (1..=16).chain([50, 51]) {
+        pipeline.push(screen_frame(&payload(i))).await;
+    }
+    let shown = || -> Vec<_> {
+        let frames = pipeline.captured.frames.lock().unwrap();
+        frames[1..]
+            .iter()
+            .map(|frame| frame.data.to_vec())
+            .collect()
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while shown().last() != Some(&payload(51)) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("video did not go on");
+
+    let shown = shown();
+    let before_gap = shown.len() - 2;
+    assert!((8..16).contains(&before_gap), "{before_gap} frames before the gap");
+    let expected: Vec<_> = (1..=before_gap).chain([50, 51]).map(payload).collect();
+    assert!(shown == expected, "frames in between are missing or out of order");
+}
+
+/// The car's queue is full and stays full. Drawing the overlay must not wait for it.
+#[tokio::test]
+async fn overlay_does_not_wait_for_a_full_car_queue() {
+    let (_session, mut car_screen) = screen_transmit();
+    while !car_screen.is_full() {
+        car_screen.push_frame(encoded_frame(0)).await.unwrap();
+    }
+    let mut overlay = OverlayManager::new(800, 480, 60, 160.0, None);
+    overlay.set_car_peer(TeardownGuard::noop(car_screen));
+
+    let end = Instant::now() + Duration::from_millis(1500);
+    while Instant::now() < end {
+        tokio::time::timeout(Duration::from_millis(300), overlay.reconcile())
+            .await
+            .expect("overlay waited for the car");
+        overlay.sleep().await;
     }
 }
 
@@ -508,15 +601,20 @@ async fn bench_audio_rtp() {
     );
     percentiles(
         "audio rtp latency (includes the 32 ms start delay)",
-        arrivals.iter().zip(sent.iter()).map(|(a, s)| *s - *a).collect(),
+        arrivals
+            .iter()
+            .zip(sent.iter())
+            .map(|(a, s)| *s - *a)
+            .collect(),
     );
 }
 
 /// The car: shows frames, optionally slowly, and gives access to its command channel.
 #[derive(Default, Clone)]
-pub(super) struct SimCar {
+pub(crate) struct SimCar {
     pub handle: Arc<Mutex<Option<AirPlayReceiverHandleRef>>>,
     pub frames: Arc<AtomicUsize>,
+    pub modes: Arc<Mutex<Option<AirPlayModeState>>>,
     pub frame_time: Duration,
     pub without_display: bool,
 }
@@ -567,6 +665,10 @@ impl AirPlayReceiverSink for SimCar {
             hid_descriptor: TouchScreenSingleReport::descriptor(WIDTH as _, HEIGHT as _).into(),
             ..Default::default()
         });
+    }
+
+    async fn on_modes(&mut self, modes: &AirPlayModeState) {
+        self.modes.lock().unwrap().replace(*modes);
     }
 
     async fn open_screen(&mut self, _latency: Duration) -> RtspResult<ScreenReceiverSinkBox> {
@@ -627,15 +729,17 @@ async fn connect(peer_ip: SocketAddr) -> AirPlayTransmitterProxyRef {
 }
 
 /// The dongle's connection to a car that is listening on loopback.
-pub(super) async fn connect_car(car: SimCar) -> (RtspHelper, TeardownGuard<AirPlayTransmitterProxyRef>) {
+pub(crate) async fn connect_car(car: SimCar) -> (RtspHelper, TeardownGuard<AirPlayTransmitterProxyRef>) {
     let (helper, addr) = listen(car);
     (helper, TeardownGuard::noop(connect(addr).await))
 }
 
-pub(super) struct Sim {
+pub(crate) struct Sim {
     pub car: SimCar,
     pub phone: AirPlayTransmitterProxyRef,
     keyframe_wanted: Arc<AtomicBool>,
+    /// What the iPhone's session reports to the car's
+    ops: mpsc::UnboundedSender<TxAdapterOp>,
     /// Resolves once the dongle's car session is over.
     pub car_session_ended: oneshot::Receiver<()>,
     _car: RtspHelper,
@@ -647,15 +751,22 @@ impl Sim {
         let (car_helper, car_addr) = listen(car.clone());
         let (ready_tx, ready_rx) = oneshot::channel();
         let (ended_tx, car_session_ended) = oneshot::channel();
+        let (op_tx, op_rx) = mpsc::unbounded();
+        let ops = op_tx.clone();
         spawn_fork("sim_dongle", move || {
             spawn(async move {
-                let (op_tx, op_rx) = mpsc::unbounded();
                 let mut manager = CarManager::new(TeardownGuard::noop(connect(car_addr).await), op_rx, None)
                     .await
                     .unwrap();
                 prepare(&mut manager);
-                let (_iphone, addr) = listen(CarPlayRxSession::new(TxAdapter::new(op_tx)));
+                let (mut iphone, addr) = listen(CarPlayRxSession::new(TxAdapter::new(op_tx)));
                 let _ = ready_tx.send(addr);
+                // Forgets the session once the iPhone is gone, as the server of the real dongle does
+                let _iphone = spawn(async move {
+                    while iphone.reconcile().await.is_ok() {
+                        iphone.sleep().await;
+                    }
+                });
                 manager.worker().await;
                 let _ = ended_tx.send(());
             })
@@ -667,6 +778,7 @@ impl Sim {
             car,
             phone,
             keyframe_wanted: Default::default(),
+            ops,
             car_session_ended,
             _car: car_helper,
         }
@@ -683,6 +795,22 @@ impl Sim {
                     .into(),
                 timestamp: None,
             }));
+    }
+
+    /// Waits for the next command the dongle has passed on.
+    pub async fn next_command(&self) -> CommandPending {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match self.phone.pop_command().await {
+                    // Sent whenever an iPhone connects
+                    Some(mut cmd) if matches!(cmd.command(), Command::ForceKeyFrame(_)) => cmd.respond_ok(),
+                    Some(cmd) => return cmd,
+                    None => {}
+                }
+            }
+        })
+        .await
+        .expect("no command reached the iPhone")
     }
 
     /// Answers every command and notes when the touches among them arrived.
@@ -741,7 +869,7 @@ impl Sim {
 }
 
 /// A car screen whose queue is only emptied once per period, however fast frames arrive.
-pub(super) fn slow_car_screen(period: Duration) -> (ScreenTransmitProxy, AbortOnDropHandle<()>, Arc<AtomicUsize>) {
+pub(crate) fn slow_car_screen(period: Duration) -> (ScreenTransmitProxy, AbortOnDropHandle<()>, Arc<AtomicUsize>) {
     let (mut session, proxy) = screen_transmit();
     let mut sink = CaptureSink::default();
     let shown = sink.count.clone();
@@ -778,7 +906,13 @@ async fn measure_touches(name: &str, sim: &Sim, shown: &AtomicUsize, touches: us
     let (pushed, shown) = (pushed.load(Ordering::Relaxed), shown.load(Ordering::Relaxed));
     println!("{name}: iPhone sent {pushed} frames, car got {shown}");
     assert!(shown > 50, "video did not reach the car");
-    percentiles(name, sent.iter().zip(received.iter()).map(|(s, r)| *r - *s).collect());
+    percentiles(
+        name,
+        sent.iter()
+            .zip(received.iter())
+            .map(|(s, r)| *r - *s)
+            .collect(),
+    );
 }
 
 #[tokio::test]
@@ -809,4 +943,117 @@ async fn bench_hid_full_car_queue() {
     })
     .await;
     measure_touches("touch latency, car screen queue full", &sim, &shown, 400).await;
+}
+
+/// Nothing is ever taken from the car's screen queue, while the iPhone keeps sending video.
+#[tokio::test]
+async fn blocked_car_screen_does_not_hold_back_touches_or_modes() {
+    let (_session, screen) = screen_transmit();
+    let sim = Sim::start(SimCar::default(), move |manager| {
+        manager.set_car_screen(TeardownGuard::noop(screen));
+    })
+    .await;
+    let (_video, _) = sim.stream_video().await;
+    let (_answers, received) = sim.record_touches();
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+
+    for i in 0..60 {
+        sim.touch(i);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let modes = sim
+        .car
+        .handle()
+        .send_command(Command::ChangeModes(car_takes_audio()))
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(1), modes)
+        .await
+        .expect("changeModes waited for the car screen")
+        .unwrap();
+    assert_eq!(received.lock().unwrap().len(), 60);
+}
+
+fn car_takes_audio() -> ChangeModes {
+    ChangeModes {
+        app_states: vec![],
+        resources: vec![Resource::take(
+            ResourceID::MainAudio,
+            ResourceTransferPriority::UserInitiated,
+            ResourceConstraint::UserInitiated,
+            ResourceConstraint::Anytime,
+        )],
+        reason_str: "radio".into(),
+        initial_permanent_entity: vec![],
+    }
+}
+
+#[tokio::test]
+async fn iphone_leaving_with_commands_inflight_keeps_the_car_session() {
+    let mut sim = Sim::start(SimCar::default(), |_| {}).await;
+    let car = sim.car.handle();
+    let night_mode = || Command::SetNightMode(CommandSetNightMode { night_mode: true });
+
+    let modes = car
+        .send_command(Command::ChangeModes(car_takes_audio()))
+        .unwrap();
+    let others = [car.send_command(night_mode()).unwrap(), car.send_command(night_mode()).unwrap()];
+    let _unanswered = [sim.next_command().await, sim.next_command().await, sim.next_command().await];
+    // Sent directly, so that it can't arrive after the commands have already failed
+    sim.ops
+        .unbounded_send(TxAdapterOp::IphoneDisconnected)
+        .unwrap();
+
+    let modes = tokio::time::timeout(Duration::from_secs(5), modes)
+        .await
+        .expect("changeModes was never answered")
+        .unwrap();
+    assert_eq!(modes.ok_payload::<ChangeModesResponse>().unwrap().status, 2);
+    for response in others {
+        let response = tokio::time::timeout(Duration::from_secs(5), response)
+            .await
+            .expect("setNightMode was never answered")
+            .unwrap();
+        assert_eq!(response.status, HttpStatus::Ok);
+    }
+
+    // The car's session still works, now without an iPhone
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        sim.car_session_ended
+            .try_recv()
+            .is_err_and(|err| err == oneshot::error::TryRecvError::Empty)
+    );
+    let response = car.send_command(night_mode()).unwrap().await.unwrap();
+    assert_eq!(response.status, HttpStatus::Ok);
+}
+
+#[tokio::test]
+async fn change_modes_without_a_usable_answer_does_not_hold_back_modes() {
+    let sim = Sim::start(SimCar::default(), |_| {}).await;
+    let response = sim
+        .car
+        .handle()
+        .send_command(Command::ChangeModes(car_takes_audio()))
+        .unwrap();
+    sim.next_command().await.respond_err();
+    assert_eq!(response.await.unwrap().status, HttpStatus::InternalServerError);
+
+    let accessory_has_audio = AirPlayModeState {
+        main_audio: ResourceState::AccessoryHas,
+        ..Default::default()
+    };
+    sim.phone.assert_modes(accessory_has_audio).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !sim
+            .car
+            .modes
+            .lock()
+            .unwrap()
+            .is_some_and(|modes| modes.main_audio == ResourceState::AccessoryHas)
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the iPhone's modes never reached the car");
 }
