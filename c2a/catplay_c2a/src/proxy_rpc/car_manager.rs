@@ -29,6 +29,7 @@ use crate::{
         AltScreenManager, ModesArbiter, TxAdapterOp, car_to_iphone_command_task::CarToIphoneCommandTask, hid_forwarder::HidForwarder,
         overlay_manager::OverlayManager,
     },
+    session_status::{ConnectedGuard, Peer},
 };
 
 use super::audio_info::filter_audio_sample_rates;
@@ -61,11 +62,13 @@ pub struct CarManager {
 
     error: Option<CarManagerError>,
     proxy_rx: mpsc::UnboundedReceiver<TxAdapterOp>,
+    _connected: ConnectedGuard,
 }
 
 struct IphonePeer {
     car_to_iphone_proxy: FuturesOrdered<CarToIphoneCommandTask>,
     iphone: AirPlayReceiverHandleRef,
+    _connected: ConnectedGuard,
 }
 
 #[derive(Debug, Clone, thiserror::Error)]
@@ -122,6 +125,7 @@ impl CarManager {
             car_state: car,
             proxy_rx,
             tx_current: None,
+            _connected: ConnectedGuard::new(Peer::Car),
         })
     }
 
@@ -448,6 +452,7 @@ impl CarManager {
         self.iphone_peer.replace(IphonePeer {
             car_to_iphone_proxy: Default::default(),
             iphone: handle.clone(),
+            _connected: ConnectedGuard::new(Peer::Iphone),
         });
         self.hid
             .replace(HidForwarder::new(handle.clone(), &self.car_state.info_cached().hid_devices));

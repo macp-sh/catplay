@@ -7,6 +7,7 @@ mod main_init;
 mod mfi_manager;
 mod prod_gadget;
 pub mod proxy;
+mod session_status;
 mod ui;
 
 pub mod audiov2;

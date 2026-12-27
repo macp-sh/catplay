@@ -1,6 +1,6 @@
 use std::{error::Error, fs};
 
-use crate::{AppConfig, CarPlayOutputManager, HomeKitManager, MfiManager};
+use crate::{AppConfig, CarPlayOutputManager, HomeKitManager, MfiManager, session_status};
 // use catplay_iap2_usb_gadget::gadget::GadgetHelper;
 use catplay_util::{EventReconciler, EventSleeper};
 use tokio::signal;
@@ -50,6 +50,7 @@ impl Main {
 
         let mut output = CarPlayOutputManager::new();
         output.start(&config, &mfi, &homekit)?;
+        session_status::publish();
 
         Ok(Main {
             mfi: Some(mfi),
