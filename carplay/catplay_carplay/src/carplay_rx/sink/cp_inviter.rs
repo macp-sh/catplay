@@ -1,4 +1,9 @@
-use std::{io, time::Duration};
+use std::{
+    io,
+    net::SocketAddr,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 
 use catplay_bonjour::{Bonjour, BonjourEntryHandle, BonjourType};
 use catplay_util::{AbortOnDropHandle, sleep, spawn};
@@ -7,6 +12,81 @@ use macaddr::MacAddr6;
 use tokio::select;
 
 use crate::ctrl::{CarPlayCtrlBonjourEntry, CarPlayCtrlClient};
+
+/// Invites that an iPhone has accepted in a row without connecting to us.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcceptedInvites {
+    /// Bluetooth address of the iPhone. Unrelated to its address on the Wi-Fi.
+    pub bt_mac: Option<MacAddr6>,
+    pub addrs: Vec<SocketAddr>,
+    pub count: usize,
+    pub first: Instant,
+    pub last: Instant,
+}
+
+/// Notes which invites were accepted and whether a connection came of it.
+#[derive(Clone, Default)]
+pub struct InviteMonitor(Arc<Mutex<InviteMonitorState>>);
+
+#[derive(Default)]
+struct InviteMonitorState {
+    accepted: Option<AcceptedInvites>,
+    last_connection: Option<Instant>,
+}
+
+impl InviteMonitor {
+    /// After a longer pause the iPhone may have been away, so counting starts over.
+    const MAX_PAUSE: Duration = Duration::from_secs(10);
+    /// Time for a new connection to turn into a session. Pairing can take several seconds.
+    const CONNECTION_GRACE: Duration = Duration::from_secs(15);
+
+    pub fn accepted(&self, now: Instant) -> Option<AcceptedInvites> {
+        self.0
+            .lock()
+            .unwrap()
+            .accepted
+            .clone()
+            .filter(|accepted| now.saturating_duration_since(accepted.last) <= Self::MAX_PAUSE)
+    }
+
+    pub fn on_accepted(&self, bt_mac: Option<MacAddr6>, addrs: &[SocketAddr], now: Instant) {
+        let mut state = self.0.lock().unwrap();
+        if state
+            .last_connection
+            .is_some_and(|connection| now.saturating_duration_since(connection) < Self::CONNECTION_GRACE)
+        {
+            return;
+        }
+
+        match state.accepted.as_mut() {
+            Some(accepted) if accepted.bt_mac == bt_mac && now.saturating_duration_since(accepted.last) <= Self::MAX_PAUSE => {
+                accepted.addrs = addrs.into();
+                accepted.count += 1;
+                accepted.last = now;
+            }
+            _ => {
+                state.accepted = Some(AcceptedInvites {
+                    bt_mac,
+                    addrs: addrs.into(),
+                    count: 1,
+                    first: now,
+                    last: now,
+                });
+            }
+        }
+    }
+
+    pub fn on_connection(&self, now: Instant) {
+        *self.0.lock().unwrap() = InviteMonitorState {
+            accepted: None,
+            last_connection: Some(now),
+        };
+    }
+
+    pub fn reset(&self) {
+        self.0.lock().unwrap().accepted = None;
+    }
+}
 
 /// Keeps sending CarPlay invites to iPhones, until the struct is dropped.
 pub struct CarPlayInviter {
@@ -17,13 +97,13 @@ pub struct CarPlayInviter {
 }
 
 impl CarPlayInviter {
-    pub fn new(iface: &str, mac_addr: MacAddr6, entry: BonjourEntryHandle) -> io::Result<Self> {
+    pub fn new(iface: &str, mac_addr: MacAddr6, entry: BonjourEntryHandle, monitor: InviteMonitor) -> io::Result<Self> {
         let bonjour = Bonjour::with_iface(iface, BonjourType::Ipv6AndIpv4)?;
-        Ok(Self::with_bonjour(&bonjour, mac_addr, entry))
+        Ok(Self::with_bonjour(&bonjour, mac_addr, entry, monitor))
     }
 
-    pub fn with_bonjour(bonjour: &Bonjour, mac_addr: MacAddr6, entry: BonjourEntryHandle) -> Self {
-        let task = spawn(Self::work(bonjour.clone(), mac_addr, entry.clone()));
+    pub fn with_bonjour(bonjour: &Bonjour, mac_addr: MacAddr6, entry: BonjourEntryHandle, monitor: InviteMonitor) -> Self {
+        let task = spawn(Self::work(bonjour.clone(), mac_addr, entry.clone(), monitor));
 
         Self {
             _bonjour: bonjour.clone(),
@@ -33,7 +113,7 @@ impl CarPlayInviter {
         }
     }
 
-    async fn work(bonjour: Bonjour, mac_addr: MacAddr6, entry: BonjourEntryHandle) {
+    async fn work(bonjour: Bonjour, mac_addr: MacAddr6, entry: BonjourEntryHandle, monitor: InviteMonitor) {
         const TIMEOUT: Duration = Duration::from_secs(3);
         const MAX_ATTEMPTS: usize = 5;
         const RETRY_DELAY: Duration = Duration::from_millis(1000);
@@ -63,13 +143,17 @@ impl CarPlayInviter {
                 let hostname = &phone.1.entry.meta.hostname;
 
                 // Note that id is guaranteed to be a Bluetooth ID of the phone
-                let _id = &phone.1.entry.data.id;
+                let bt_mac = phone.1.entry.data.id.parse().ok();
                 for i in 0..MAX_ATTEMPTS {
                     debug!("Inviting client(attempt {}/{}): {:?}", i + 1, MAX_ATTEMPTS, hostname);
                     select! {
                         result = client.connect(&mac_addr, TIMEOUT) => {
                             match result {
-                                Ok(_) => { debug!("Invite accepted by {}", hostname); break },
+                                Ok(_) => {
+                                    debug!("Invite accepted by {}", hostname);
+                                    monitor.on_accepted(bt_mac, &phone.1.entry.meta.addrs, Instant::now());
+                                    break
+                                },
                                 Err(err) => {
                                     debug!("Invite rejected by {}: {err:?}", hostname)
                                 }
@@ -81,6 +165,8 @@ impl CarPlayInviter {
                         }
                     }
                 }
+            } else {
+                monitor.reset();
             }
 
             select! {
@@ -96,5 +182,54 @@ impl CarPlayInviter {
 impl Drop for CarPlayInviter {
     fn drop(&mut self) {
         debug!("Dropped CarPlayInviter!");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PHONE: Option<MacAddr6> = Some(MacAddr6::new(1, 2, 3, 4, 5, 6));
+    const OTHER: Option<MacAddr6> = Some(MacAddr6::new(6, 5, 4, 3, 2, 1));
+
+    #[test]
+    fn counts_invites_of_one_iphone_in_a_row() {
+        let monitor = InviteMonitor::default();
+        let start = Instant::now();
+        let at = |secs| start + Duration::from_secs(secs);
+        let count = |secs| {
+            monitor
+                .accepted(at(secs))
+                .map(|accepted| (accepted.count, accepted.first))
+        };
+
+        assert_eq!(count(0), None);
+        monitor.on_accepted(PHONE, &[], at(0));
+        monitor.on_accepted(PHONE, &[], at(1));
+        monitor.on_accepted(PHONE, &[], at(6));
+        assert_eq!(count(6), Some((3, at(0))));
+        assert_eq!(count(17), None, "too long ago");
+
+        monitor.on_accepted(PHONE, &[], at(17));
+        assert_eq!(count(17), Some((1, at(17))), "the iPhone was away");
+        monitor.on_accepted(OTHER, &[], at(18));
+        assert_eq!(count(18), Some((1, at(18))), "another iPhone");
+        monitor.reset();
+        assert_eq!(count(18), None);
+    }
+
+    #[test]
+    fn connection_gets_time_to_become_a_session() {
+        let monitor = InviteMonitor::default();
+        let start = Instant::now();
+        let at = |secs| start + Duration::from_secs(secs);
+
+        monitor.on_accepted(PHONE, &[], at(0));
+        monitor.on_connection(at(1));
+        assert_eq!(monitor.accepted(at(1)), None);
+        monitor.on_accepted(PHONE, &[], at(14));
+        assert_eq!(monitor.accepted(at(14)), None);
+        monitor.on_accepted(PHONE, &[], at(16));
+        assert_eq!(monitor.accepted(at(16)).unwrap().count, 1);
     }
 }

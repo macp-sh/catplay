@@ -1,4 +1,4 @@
-use std::{io, sync::Arc};
+use std::{io, sync::Arc, time::Instant};
 
 use catplay_bonjour::{Bonjour, BonjourEntryHandle, BonjourType};
 use catplay_hap::HomekitStorageRef;
@@ -11,7 +11,7 @@ use macaddr::MacAddr6;
 use crate::{
     carplay_rx::{
         AirPlayReceiverProfile, AirPlayReceiverSink, AirPlayReceiverSinkCallback,
-        sink::{AirPlayReceiver, AirPlayServerShared, CarPlayInviter},
+        sink::{AirPlayReceiver, AirPlayServerShared, CarPlayInviter, InviteMonitor},
     },
     common::AirPlayBonjourEntry,
     rtsp_session::RtspReceiver,
@@ -27,6 +27,7 @@ pub struct AirPlayServer {
     bonjour_entry: Option<BonjourEntryHandle>,
     bonjour: Option<Bonjour>,
     inviter: Option<CarPlayInviter>,
+    invites: InviteMonitor,
 
     listener_handle: Option<TcpServer<RtspReceiver<AirPlayReceiver>>>,
     shared: AirPlayServerShared,
@@ -54,6 +55,7 @@ impl AirPlayServer {
             bonjour_entry: None,
             bonjour: None,
             inviter: None,
+            invites: Default::default(),
             listener_handle: None,
             shared,
             profile,
@@ -66,6 +68,7 @@ impl AirPlayServer {
         let homekit = self.homekit.clone();
         let mfi = self.mfi.clone();
         let shared = self.shared.clone();
+        let invites = self.invites.clone();
 
         let callback = self.sink.clone();
         let iface = self.iface.clone();
@@ -74,6 +77,7 @@ impl AirPlayServer {
 
         let listener = TcpServer::bind_iface(&self.iface, self.port, move |peer| {
             debug!("Accepted connection from peer {peer:?}");
+            invites.on_connection(Instant::now());
             let sink = (callback)();
 
             let session = AirPlayReceiver::new(&iface, mac_addr, homekit.clone(), mfi.clone(), shared.clone(), sink, profile);
@@ -109,13 +113,29 @@ impl AirPlayServer {
             return true;
         }
 
-        self.inviter
-            .replace(CarPlayInviter::with_bonjour(bonjour, self.mac_addr, bonjour_entry.clone()));
+        self.inviter.replace(CarPlayInviter::with_bonjour(
+            bonjour,
+            self.mac_addr,
+            bonjour_entry.clone(),
+            self.invites.clone(),
+        ));
         true
     }
 
     pub fn stop_inviting(&mut self) {
         self.inviter = None;
+        self.invites.reset();
+    }
+
+    pub fn invites(&self) -> &InviteMonitor {
+        &self.invites
+    }
+
+    /// Announces the AirPlay server again, for iPhones that have missed or forgotten it.
+    pub fn reannounce(&self) {
+        if let Some(entry) = self.bonjour_entry.as_ref() {
+            entry.reannounce();
+        }
     }
 }
 
