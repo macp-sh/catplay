@@ -1,5 +1,5 @@
-use catplay_util::{AbortOnDropHandle, spawn, spawn_blocking};
-use dbus::arg::RefArg;
+use catplay_util::{AbortOnDropHandle, sleep, spawn, spawn_blocking};
+use dbus::arg::{PropMap, RefArg, prop_cast};
 use dbus::channel::MatchingReceiver;
 use dbus::message::MatchRule;
 use dbus::nonblock::{Proxy, SyncConnection};
@@ -12,13 +12,24 @@ use std::{
         Arc,
         atomic::{AtomicU32, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use crate::{
     BluezIapConnectionHandler, BluezPinAgent, BluezPinAgentStore, IAP_CHANNEL, IAP_CLIENT_UUID, IAP_SERVER_UUID, IAP_V2_UUID,
     IapConnection, IapProfile, PairingRequest, generate_iap2_sdp, register_iap_profile_interface, register_pin_agent_interface,
 };
+
+/// A device that has been paired, whether it is around or not
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PairedDevice {
+    pub mac: MacAddr6,
+    pub name: String,
+    pub connected: bool,
+}
+
+/// What org.freedesktop.DBus.ObjectManager returns: properties by object and interface
+type ManagedObjects = HashMap<dbus::Path<'static>, HashMap<String, PropMap>>;
 
 pub type BluezValue = dbus::arg::Variant<Box<dyn RefArg + 'static>>;
 
@@ -88,6 +99,48 @@ pub(crate) fn bluez_parse_path(path: &str) -> Option<(String, String)> {
     let mac = raw_mac.replace('_', ":").to_lowercase();
 
     Some((iface.to_string(), mac))
+}
+
+fn device_path(adapter: &str, mac: MacAddr6) -> String {
+    format!("/org/bluez/{adapter}/dev_{}", mac.to_string().replace(':', "_"))
+}
+
+fn flag(device: &PropMap, key: &str) -> bool {
+    prop_cast::<bool>(device, key).copied().unwrap_or(false)
+}
+
+/// Returns `None` while the pairing goes on. Nobody tells when it fails, but the other side then hangs up.
+fn pairing_outcome(device: &PropMap) -> Option<bool> {
+    match (flag(device, "Paired"), flag(device, "Connected")) {
+        (true, _) => Some(true),
+        (false, false) => Some(false),
+        (false, true) => None,
+    }
+}
+
+/// Returns the paired devices of an adapter in a stable order.
+fn paired_devices(objects: &ManagedObjects, adapter: &str) -> Vec<PairedDevice> {
+    let mut devices: Vec<_> = objects
+        .iter()
+        .filter_map(|(path, interfaces)| {
+            let (hci, mac) = bluez_parse_path(path)?;
+            let mac: MacAddr6 = mac.parse().ok()?;
+            let device = interfaces.get("org.bluez.Device1")?;
+            let text = |key| prop_cast::<String>(device, key).filter(|name| !name.trim().is_empty());
+            // Services of a device have paths of their own below that of the device
+            let is_device = path.matches('/').count() == 4;
+            (hci == adapter && is_device && flag(device, "Paired")).then(|| PairedDevice {
+                mac,
+                name: text("Alias")
+                    .or_else(|| text("Name"))
+                    .cloned()
+                    .unwrap_or_else(|| mac.to_string()),
+                connected: flag(device, "Connected"),
+            })
+        })
+        .collect();
+    devices.sort_by_cached_key(|device| (device.name.to_lowercase(), device.mac));
+    devices
 }
 
 static TOKENS: AtomicU32 = AtomicU32::new(0);
@@ -434,10 +487,65 @@ impl BluezManager {
             .await
     }
 
+    pub async fn list_paired_devices(&self, adapter: &str) -> BluezResult<Vec<PairedDevice>> {
+        let conn = Self::open_client_connection().await?;
+        let proxy = Proxy::new("org.bluez", "/", Duration::from_secs(10), conn.conn.clone());
+        let (objects,): (ManagedObjects,) = proxy
+            .method_call("org.freedesktop.DBus.ObjectManager", "GetManagedObjects", ())
+            .await?;
+        Ok(paired_devices(&objects, adapter))
+    }
+
+    /// Waits until pairing with a device is complete. Returns false if it isn't within this time.
+    ///
+    /// Accepting is not enough, as the other side has to do so as well.
+    pub async fn wait_until_paired(&self, adapter: &str, mac: MacAddr6, timeout: Duration) -> BluezResult<bool> {
+        const INTERVAL: Duration = Duration::from_millis(250);
+
+        let conn = Self::open_client_connection().await?;
+        let proxy = Proxy::new("org.bluez", device_path(adapter, mac), Duration::from_secs(10), conn.conn.clone());
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            let device: Result<(PropMap,), dbus::Error> = proxy
+                .method_call("org.freedesktop.DBus.Properties", "GetAll", ("org.bluez.Device1",))
+                .await;
+            let outcome = match device {
+                Ok((device,)) => pairing_outcome(&device),
+                // Devices that BlueZ has failed to pair with are removed after a while
+                Err(err) if err.name() == Some("org.freedesktop.DBus.Error.UnknownObject") => Some(false),
+                Err(err) => return Err(err.into()),
+            };
+            if let Some(is_paired) = outcome {
+                return Ok(is_paired);
+            }
+            sleep(INTERVAL).await;
+        }
+        Ok(false)
+    }
+
+    /// Deletes the pairing with a device, and disconnects it. Succeeds if there is none.
+    pub async fn remove_device(&self, adapter: &str, mac: MacAddr6) -> BluezResult<()> {
+        let conn = Self::open_client_connection().await?;
+        let device = dbus::Path::new(device_path(adapter, mac)).map_err(BluezError::Path)?;
+        let proxy = Proxy::new(
+            "org.bluez",
+            format!("/org/bluez/{adapter}"),
+            Duration::from_secs(10),
+            conn.conn.clone(),
+        );
+        let removed: Result<(), dbus::Error> = proxy
+            .method_call("org.bluez.Adapter1", "RemoveDevice", (device,))
+            .await;
+        match removed {
+            Err(err) if err.name() == Some("org.bluez.Error.DoesNotExist") => Ok(()),
+            result => Ok(result?),
+        }
+    }
+
     pub async fn disconnect_peer(&self, adapter: &str, addr: MacAddr6) -> BluezResult<()> {
         let conn = Self::open_client_connection().await?;
 
-        let device_path = format!("/org/bluez/{}/dev_{}", adapter, addr.to_string().replace(':', "_"));
+        let device_path = device_path(adapter, addr);
         let proxy = Proxy::new("org.bluez", device_path, Duration::from_secs(10), conn.conn.clone());
 
         let disconnect: Result<(), dbus::Error> = proxy
@@ -447,5 +555,87 @@ impl BluezManager {
         disconnect?;
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn device(name: Option<&str>, alias: Option<&str>, paired: bool, connected: bool) -> HashMap<String, PropMap> {
+        let mut props = PropMap::new();
+        for (key, value) in [("Name", name), ("Alias", alias)] {
+            if let Some(value) = value {
+                props.insert(key.into(), BluezManager::variant(value.to_string()));
+            }
+        }
+        props.insert("Paired".into(), BluezManager::variant(paired));
+        props.insert("Connected".into(), BluezManager::variant(connected));
+        HashMap::from([("org.bluez.Device1".into(), props)])
+    }
+
+    #[test]
+    fn lists_paired_devices_of_the_adapter_by_name() {
+        let adapter = HashMap::from([("org.bluez.Adapter1".to_string(), PropMap::new())]);
+        let objects: ManagedObjects = [
+            ("/org/bluez/hci0", adapter),
+            (
+                "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_01",
+                device(Some("iPhone"), Some("Bob's iPhone"), true, true),
+            ),
+            (
+                "/org/bluez/hci0/dev_00_00_00_00_00_02",
+                device(Some("Anna's iPhone"), Some(" "), true, false),
+            ),
+            ("/org/bluez/hci0/dev_00_00_00_00_00_03", device(None, None, true, false)),
+            (
+                "/org/bluez/hci0/dev_00_00_00_00_00_04",
+                device(None, Some("Only seen"), false, false),
+            ),
+            (
+                "/org/bluez/hci1/dev_00_00_00_00_00_05",
+                device(None, Some("Other adapter"), true, false),
+            ),
+            (
+                "/org/bluez/hci0/dev_00_00_00_00_00_02/service0001",
+                device(None, Some("Service"), true, false),
+            ),
+            ("/org/bluez/hci0/dev_nonsense", device(None, Some("No address"), true, false)),
+        ]
+        .into_iter()
+        .map(|(path, interfaces)| (dbus::Path::from(path), interfaces))
+        .collect();
+
+        let paired = |last, name: &str| PairedDevice {
+            mac: MacAddr6::new(0, 0, 0, 0, 0, last),
+            name: name.into(),
+            connected: false,
+        };
+        let connected = PairedDevice {
+            mac: MacAddr6::new(0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0x01),
+            name: "Bob's iPhone".into(),
+            connected: true,
+        };
+        assert_eq!(
+            paired_devices(&objects, "hci0"),
+            [paired(3, "00:00:00:00:00:03"), paired(2, "Anna's iPhone"), connected]
+        );
+    }
+
+    #[test]
+    fn pairing_is_over_once_paired_or_hung_up() {
+        let outcome = |paired, connected| pairing_outcome(&device(None, None, paired, connected)["org.bluez.Device1"]);
+        assert_eq!(outcome(false, true), None, "the iPhone still asks its user");
+        assert_eq!(outcome(true, true), Some(true));
+        assert_eq!(outcome(true, false), Some(true));
+        assert_eq!(outcome(false, false), Some(false));
+    }
+
+    #[test]
+    fn device_path_round_trips() {
+        let mac = MacAddr6::new(0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0x01);
+        assert_eq!(device_path("hci0", mac), "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_01");
+        let (hci, parsed) = bluez_parse_path(&device_path("hci0", mac)).unwrap();
+        assert_eq!((hci.as_str(), parsed.parse()), ("hci0", Ok(mac)));
     }
 }
