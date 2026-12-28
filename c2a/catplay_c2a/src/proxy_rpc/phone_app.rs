@@ -73,7 +73,6 @@ pub struct PhoneApp {
     /// `None` until BlueZ has told
     phones: Option<Vec<Phone>>,
     pairing: Option<PairingPrompt>,
-    night: bool,
     footer: Footer,
 
     /// The user wants to see the app even though an iPhone is connected.
@@ -102,7 +101,7 @@ impl PhoneApp {
     /// When to reboot if the car doesn't take the last picture
     const REBOOT_DEADLINE: Duration = Duration::from_secs(3);
 
-    pub fn new(car: CarTraits, bt_name: String, night: bool, now: Instant) -> Self {
+    pub fn new(car: CarTraits, bt_name: String, _night: bool, now: Instant) -> Self {
         Self {
             car,
             bt_name,
@@ -111,7 +110,6 @@ impl PhoneApp {
             link: Default::default(),
             phones: None,
             pairing: None,
-            night,
             footer: Default::default(),
             is_open: false,
             page: Page::Main,
@@ -133,9 +131,7 @@ impl PhoneApp {
 
     // What happens around the app
 
-    pub fn set_night(&mut self, night: bool) {
-        self.night = night;
-    }
+    pub fn set_night(&mut self, _night: bool) {}
 
     pub fn set_footer(&mut self, footer: Footer) {
         self.footer = footer;
@@ -279,10 +275,10 @@ impl PhoneApp {
             self.page()
         };
 
-        let is_welcome = matches!(screen, Screen::WaitingForConnection { .. });
         let mut state = UiState {
-            // Looks the same at any time of day, so that the first picture can come from the cache
-            night: self.night || is_welcome,
+            // Always Dark: iOS CarPlay defaults to Always Dark without notifying the car,
+            // so following the car's daytime headlight flag would clash with dark CarPlay.
+            night: true,
             right_hand_drive: self.car.right_hand_drive,
             pressed: self.pressed,
             tick: 0,

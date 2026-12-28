@@ -537,8 +537,9 @@ impl CarManager {
                 night_mode: Some(self.night_mode.into()),
                 modes: self.modes.modes_mut().serialize_to_info_request(),
 
-                // Opens our own app, see [Self::on_iphone_command]
-                oem_icon: Some(ICON_120.to_vec().into()),
+                // Opens our own app, see [Self::on_iphone_command]. Omit legacy `oem_icon`
+                // (which iOS treats as a monochrome mask) so iOS uses full-color `oem_icons`.
+                oem_icon: None,
                 oem_icon_label: Some("CatPlay".into()),
                 oem_icon_visible: true.into(),
                 oem_icons: oem_icons(),
@@ -820,7 +821,7 @@ fn oem_icons() -> Vec<OemIcon> {
             image_data: png.to_vec().into(),
             width_pixels: size,
             height_pixels: size,
-            prerendered: false.into(),
+            prerendered: true.into(),
         })
         .collect()
 }
@@ -883,10 +884,11 @@ mod tests {
         for icon in icons {
             let png = icon.image_data.as_ref();
             assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
-            // The header starts with the size
+            // The header starts with the size, and color type 2 is opaque 8-bit RGB (no alpha).
             let size = |at: usize| u32::from_be_bytes(png[at..at + 4].try_into().unwrap());
             assert_eq!((size(16), size(20)), (icon.width_pixels, icon.height_pixels));
-            assert!(!icon.prerendered.to_bool());
+            assert_eq!(png[25], 2, "prerendered OEM icons must be opaque RGB PNGs");
+            assert!(icon.prerendered.to_bool());
         }
     }
 

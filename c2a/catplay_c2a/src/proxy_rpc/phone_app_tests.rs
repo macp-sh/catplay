@@ -539,7 +539,7 @@ fn more_than_three_iphones_are_paged() {
 }
 
 #[test]
-fn works_on_either_side_and_follows_the_light() {
+fn works_on_either_side_and_stays_dark() {
     for right_hand_drive in [true, false] {
         let mut user = User::in_car(2, right_hand_drive);
         assert_eq!(user.app.view(user.now).unwrap().right_hand_drive, right_hand_drive);
@@ -547,7 +547,7 @@ fn works_on_either_side_and_follows_the_light() {
         user.tap(Target::CancelConnecting);
         for night in [false, true] {
             user.app.set_night(night);
-            assert_eq!(user.app.view(user.now).unwrap().night, night);
+            assert!(user.app.view(user.now).unwrap().night);
         }
     }
 }
