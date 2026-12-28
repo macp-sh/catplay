@@ -5,7 +5,7 @@ use catplay_carplay::{
     clock::{MediaClockBox, NtpU64},
     events::CommandPending,
     modes::{ChangeModesResponse, ResourceTransferPriority},
-    msg::{Command, CommandRequestUI, CommandType, ControllerFeature, HidDevice, InfoMessageResponse},
+    msg::{Command, CommandRequestUI, CommandType, ControllerFeature, HidDevice, InfoMessageResponse, OemIcon},
     rtsp_frame::{HttpStatus, RtspError, RtspResponse, RtspResult},
     screen::tx::ScreenTransmitProxy,
     video::Pts,
@@ -33,6 +33,7 @@ use crate::{
         overlay_manager::OverlayManager,
     },
     session_status::{ConnectedGuard, Peer},
+    ui::{ICON_120, ICON_180, ICON_256},
 };
 
 use super::audio_info::filter_audio_sample_rates;
@@ -536,10 +537,11 @@ impl CarManager {
                 night_mode: Some(self.night_mode.into()),
                 modes: self.modes.modes_mut().serialize_to_info_request(),
 
-                oem_icon: other.oem_icon,
+                // Opens our own app, see [Self::on_iphone_command]
+                oem_icon: Some(ICON_120.to_vec().into()),
                 oem_icon_label: Some("CatPlay".into()),
-                oem_icon_visible: other.oem_icon_visible,
-                oem_icons: other.oem_icons,
+                oem_icon_visible: true.into(),
+                oem_icons: oem_icons(),
 
                 manufacturer: other.manufacturer,
                 model: other.model,
@@ -811,6 +813,18 @@ fn negotiate_proxied_features(offered: &[ControllerFeature], car_enabled: &[Cont
         .collect()
 }
 
+fn oem_icons() -> Vec<OemIcon> {
+    [(120, ICON_120), (180, ICON_180), (256, ICON_256)]
+        .into_iter()
+        .map(|(size, png)| OemIcon {
+            image_data: png.to_vec().into(),
+            width_pixels: size,
+            height_pixels: size,
+            prerendered: false.into(),
+        })
+        .collect()
+}
+
 /// Notes the descriptors of the car's touchscreens, as every car has its own and they decide where a touch is.
 fn log_touchscreens(devices: &[HidDevice]) {
     let is_touchscreen =
@@ -864,6 +878,26 @@ mod tests {
     #[test]
     fn descriptors_are_logged_as_plain_hex() {
         assert_eq!(to_hex(&[0x05, 0x0D, 0x09, 0xFF]), "050d09ff");
+    }
+
+    #[test]
+    fn oem_icons_are_ours_in_the_sizes_they_claim() {
+        let icons = oem_icons();
+        assert_eq!(
+            icons
+                .iter()
+                .map(|icon| icon.width_pixels)
+                .collect::<Vec<_>>(),
+            [120, 180, 256]
+        );
+        for icon in icons {
+            let png = icon.image_data.as_ref();
+            assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+            // The header starts with the size
+            let size = |at: usize| u32::from_be_bytes(png[at..at + 4].try_into().unwrap());
+            assert_eq!((size(16), size(20)), (icon.width_pixels, icon.height_pixels));
+            assert!(!icon.prerendered.to_bool());
+        }
     }
 
     #[test]

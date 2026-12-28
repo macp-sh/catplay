@@ -1205,6 +1205,22 @@ async fn button_of_the_car_leads_from_the_app_to_carplay() {
     assert_eq!(received.lock().unwrap().len(), 2);
 }
 
+#[tokio::test]
+async fn iphone_gets_our_icon_instead_of_the_cars() {
+    let sim = Sim::start(SimCar::default(), |_| {}).await;
+    let info = sim.phone.info_cached();
+    let png = include_bytes!("../../assets/catplay-ios-icon-120.png");
+    assert_eq!(info.oem_icon.as_ref().unwrap().as_ref(), png);
+    assert_eq!(info.oem_icon_label.as_deref(), Some("CatPlay"));
+    assert!(info.oem_icon_visible.to_bool());
+    let sizes: Vec<_> = info
+        .oem_icons
+        .iter()
+        .map(|icon| (icon.width_pixels, icon.height_pixels))
+        .collect();
+    assert_eq!(sizes, [(120, 120), (180, 180), (256, 256)]);
+}
+
 /// Simulated iPhones say that this is their address.
 const SIM_PHONE: MacAddr6 = MacAddr6::new(0xFF, 0xEE, 0xDD, 0xCC, 0xBB, 0xAA);
 
