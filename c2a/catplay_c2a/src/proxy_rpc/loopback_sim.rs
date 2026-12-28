@@ -1210,7 +1210,10 @@ async fn iphone_gets_our_icon_instead_of_the_cars() {
     let sim = Sim::start(SimCar::default(), |_| {}).await;
     let info = sim.phone.info_cached();
     let png = include_bytes!("../../assets/catplay-ios-icon-120.png");
-    assert_eq!(info.oem_icon.as_ref().unwrap().as_ref(), png);
+    // Legacy oemIcon is omitted so iOS doesn't treat it as a monochrome mask.
+    assert!(info.oem_icon.is_none());
+    assert_eq!(info.oem_icons[0].image_data.as_ref(), png);
+    assert!(info.oem_icons.iter().all(|icon| icon.prerendered.to_bool()));
     assert_eq!(info.oem_icon_label.as_deref(), Some("CatPlay"));
     assert!(info.oem_icon_visible.to_bool());
     let sizes: Vec<_> = info
