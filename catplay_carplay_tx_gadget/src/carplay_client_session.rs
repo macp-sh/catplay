@@ -681,7 +681,7 @@ impl CsmSession for CarPlayClientSession {
             if self.id.wants_rx(DeviceInformationUpdate::PACKET_ID) {
                 self.send(
                     &DeviceInformationUpdate {
-                        device_name: Some("iPhone SIM".into()),
+                        device_name: Some("CatPlay".into()),
                     },
                     &_handle,
                 )?;

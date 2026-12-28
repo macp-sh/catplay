@@ -524,3 +524,15 @@ async fn mfi_chip_does_not_hold_back_the_iphones_commands() {
     assert!(start.elapsed() > Duration::from_millis(900));
     assert_eq!(iphone.iap2.receive::<AuthenticationResponse>(1).await.len(), 1);
 }
+
+#[tokio::test]
+async fn car_is_told_our_name() {
+    let dongle = Dongle::start().await;
+    let info = IdentificationInformation {
+        messages_received_from_device: [DeviceInformationUpdate::PACKET_ID][..].into(),
+        ..car_without_gps()
+    };
+    let (car, _link) = dongle.plug_in(info).await;
+    let update = car.receive::<DeviceInformationUpdate>(1).await.remove(0);
+    assert_eq!(update.device_name.as_deref(), Some("CatPlay"));
+}
