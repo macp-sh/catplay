@@ -23,7 +23,10 @@ pub enum TxAdapterOp {
     IphoneConnected {
         handle: AirPlayReceiverHandleRef,
     },
-    IphoneDisconnected,
+    /// Sent for every [Self::IphoneConnected], but the next iPhone may have connected already.
+    IphoneDisconnected {
+        handle: AirPlayReceiverHandleRef,
+    },
     ScreenChannel {
         channel: mpsc::UnboundedReceiver<ScreenProxyOp>,
     },
@@ -179,7 +182,12 @@ impl TxAdapter {
     pub async fn on_shutdown(&mut self) {}
 
     pub fn on_drop(&mut self) {
-        let _ = self.car.unbounded_send(TxAdapterOp::IphoneDisconnected {});
+        // An iPhone that was turned away has never connected
+        if let Some(handle) = self.handle.take() {
+            let _ = self
+                .car
+                .unbounded_send(TxAdapterOp::IphoneDisconnected { handle });
+        }
     }
 
     pub async fn on_modes(&mut self, modes: AirPlayModeState) {

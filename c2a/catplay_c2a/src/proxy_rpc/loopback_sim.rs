@@ -700,12 +700,17 @@ impl EventReconciler for SimCar {
 type RtspHelper = TcpHelper<RtspReceiver<AirPlayReceiver>>;
 
 pub(super) fn listen(sink: impl AirPlayReceiverSink) -> (RtspHelper, SocketAddr) {
+    listen_shared(sink, AirPlayServerShared::new())
+}
+
+/// Only one of those that share this can have a session.
+fn listen_shared(sink: impl AirPlayReceiverSink, shared: AirPlayServerShared) -> (RtspHelper, SocketAddr) {
     let receiver = AirPlayReceiver::new(
         "sim",
         MacAddr6::default(),
         HomekitStorageFile::memory(),
         None,
-        AirPlayServerShared::new(),
+        shared,
         Box::new(sink),
         AirPlayReceiverProfile::CarPlay,
     );
@@ -740,6 +745,8 @@ pub(crate) struct Sim {
     keyframe_wanted: Arc<AtomicBool>,
     /// What the iPhone's session reports to the car's
     ops: mpsc::UnboundedSender<TxAdapterOp>,
+    /// Holds the iPhone's session
+    shared: AirPlayServerShared,
     /// Resolves once the dongle's car session is over.
     pub car_session_ended: oneshot::Receiver<()>,
     _car: RtspHelper,
@@ -753,13 +760,15 @@ impl Sim {
         let (ended_tx, car_session_ended) = oneshot::channel();
         let (op_tx, op_rx) = mpsc::unbounded();
         let ops = op_tx.clone();
+        let shared = AirPlayServerShared::new();
+        let dongle_shared = shared.clone();
         spawn_fork("sim_dongle", move || {
             spawn(async move {
                 let mut manager = CarManager::new(TeardownGuard::noop(connect(car_addr).await), op_rx, None)
                     .await
                     .unwrap();
                 prepare(&mut manager);
-                let (mut iphone, addr) = listen(CarPlayRxSession::new(TxAdapter::new(op_tx)));
+                let (mut iphone, addr) = listen_shared(CarPlayRxSession::new(TxAdapter::new(op_tx)), dongle_shared);
                 let _ = ready_tx.send(addr);
                 // Forgets the session once the iPhone is gone, as the server of the real dongle does
                 let _iphone = spawn(async move {
@@ -779,6 +788,7 @@ impl Sim {
             phone,
             keyframe_wanted: Default::default(),
             ops,
+            shared,
             car_session_ended,
             _car: car_helper,
         }
@@ -999,8 +1009,9 @@ async fn iphone_leaving_with_commands_inflight_keeps_the_car_session() {
     let others = [car.send_command(night_mode()).unwrap(), car.send_command(night_mode()).unwrap()];
     let _unanswered = [sim.next_command().await, sim.next_command().await, sim.next_command().await];
     // Sent directly, so that it can't arrive after the commands have already failed
+    let handle = sim.shared.borrow().unwrap();
     sim.ops
-        .unbounded_send(TxAdapterOp::IphoneDisconnected)
+        .unbounded_send(TxAdapterOp::IphoneDisconnected { handle })
         .unwrap();
 
     let modes = tokio::time::timeout(Duration::from_secs(5), modes)
@@ -1056,4 +1067,18 @@ async fn change_modes_without_a_usable_answer_does_not_hold_back_modes() {
     })
     .await
     .expect("the iPhone's modes never reached the car");
+}
+
+#[tokio::test]
+async fn late_goodbye_of_an_iphone_does_not_end_the_session_of_the_next() {
+    let sim = Sim::start(SimCar::default(), |_| {}).await;
+    let (_answers, received) = sim.record_touches();
+    let handle = detached_handle();
+    sim.ops
+        .unbounded_send(TxAdapterOp::IphoneDisconnected { handle })
+        .unwrap();
+    sim.touch(0);
+    sim.touch(1);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(received.lock().unwrap().len(), 2);
 }

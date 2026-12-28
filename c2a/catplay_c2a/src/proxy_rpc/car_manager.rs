@@ -20,6 +20,7 @@ use std::{
     collections::VecDeque,
     path::PathBuf,
     str::FromStr,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -394,8 +395,15 @@ impl CarManager {
             TxAdapterOp::IphoneConnected { handle } => {
                 self.on_peer_connected(handle);
             }
-            TxAdapterOp::IphoneDisconnected => {
-                self.on_peer_disconnect();
+            TxAdapterOp::IphoneDisconnected { handle } => {
+                let is_current = self
+                    .iphone_peer
+                    .as_ref()
+                    .is_some_and(|peer| Arc::ptr_eq(&peer.iphone, &handle));
+                match is_current {
+                    true => self.on_peer_disconnect(),
+                    false => info!("Another iPhone has disconnected, the current one stays"),
+                }
             }
             TxAdapterOp::ScreenChannel { channel } => {
                 debug!("iPhone: screen");
