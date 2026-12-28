@@ -7,12 +7,16 @@ mod export;
 pub use export::SurfaceSaveError;
 mod font_renderer;
 mod layout;
+mod path;
 mod png;
 mod renderer;
+mod shapes;
 mod surface;
 
 pub use asset_cache::*;
 pub use font_renderer::*;
 pub use layout::*;
+pub use path::*;
 pub use renderer::*;
+pub use shapes::*;
 pub use surface::*;

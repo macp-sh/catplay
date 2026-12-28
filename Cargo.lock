@@ -423,6 +423,7 @@ name = "catplay_fb"
 version = "0.1.0"
 dependencies = [
  "ab_glyph",
+ "ab_glyph_rasterizer",
  "catplay_cache",
  "catplay_jpeg",
  "catplay_raster",
