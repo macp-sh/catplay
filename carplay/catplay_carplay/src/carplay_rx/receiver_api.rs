@@ -15,7 +15,7 @@ use crate::{
     carplay_rx::sink::AirPlayServerShared,
     clock::MediaClockBox,
     modes::{AirPlayModeState, AppState, ChangeModes, Resource, ResourceConstraint, ResourceID, ResourceTransferPriority},
-    msg::{AudioFormat, AudioType, Command, ControllerFeature, HidDevice, InfoMessageResponse, StreamType},
+    msg::{AudioFormat, AudioType, Command, ControllerFeature, HidDevice, InfoMessageResponse, InitialSetup, StreamType},
     rtp::RtpReceiverError,
     rtsp_frame::{HttpStatus, RtspError, RtspFuture, RtspResponse, RtspResult},
     screen::rx::ScreenReceiverSinkBox,
@@ -175,9 +175,16 @@ pub type AirPlayReceiverHandleRef = Arc<dyn AirPlayReceiverHandle>;
 #[allow(unused)]
 #[async_trait]
 pub trait AirPlayReceiverSink: AsyncShutdownDyn + EventReconcilerDyn<Error = RtspError> + EventSleeperDyn + Send + 'static {
+    /// Allows rejecting a device by what it says about itself, before anything is set up for it.
+    ///
+    /// Another session may still be active at this point, so this one can fail for that reason later.
+    fn authorize(&mut self, setup: &InitialSetup) -> RtspResult<()> {
+        Ok(())
+    }
+
     /// Called in "initial setup" phase.
     ///
-    /// This is guaranteed to be the first callback to be received by the user, which can be used
+    /// This is guaranteed to be the first callback to be received by the user after [Self::authorize], which can be used
     /// to prepare data for next setup-related callbacks.
     fn init(&mut self, session: AirPlayReceiverHandleRef) -> RtspResult<()> {
         Ok(())

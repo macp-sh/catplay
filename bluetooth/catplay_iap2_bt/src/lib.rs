@@ -23,6 +23,9 @@ pub enum BluetoothError {
 
 pub type BluetoothResult<T> = Result<T, BluetoothError>;
 
+/// Told about a peer that has connected. Returns whether to talk to it.
+type ConnectionCallback = Arc<dyn Fn(MacAddr6) -> bool + Send + Sync>;
+
 pub struct BluetoothManager {
     hcihacks: bool,
     carplay: bool,
@@ -33,6 +36,7 @@ pub struct BluetoothManager {
     adapter: String,
     bluez: Option<BluezManager>,
     csm: CsmSessionCallback,
+    on_connection: ConnectionCallback,
 
     last_connect: Arc<Mutex<Option<MacAddr6>>>,
 }
@@ -57,8 +61,15 @@ impl BluetoothManager {
             adapter: adapter.into(),
             bluez: None,
             csm,
+            on_connection: Arc::new(|_| true),
             last_connect: Default::default(),
         }
+    }
+
+    /// Sets a callback that is told about every peer that connects, and decides whether to talk to it.
+    pub fn with_connection_callback(mut self, callback: impl Fn(MacAddr6) -> bool + Send + Sync + 'static) -> Self {
+        self.on_connection = Arc::new(callback);
+        self
     }
 
     /// Sets Powered = true on Bluetooth adapter.
@@ -74,6 +85,14 @@ impl BluetoothManager {
         let bluez = BluezManager::new();
         bluez
             .iap2_connect(adapter, &iphone_bt_mac.to_string())
+            .await?;
+        Ok(())
+    }
+
+    /// Ends the Bluetooth connection to an iPhone. It stays paired.
+    pub async fn disconnect_iphone(adapter: &str, iphone_bt_mac: MacAddr6) -> BluetoothResult<()> {
+        BluezManager::new()
+            .disconnect_peer(adapter, iphone_bt_mac)
             .await?;
         Ok(())
     }
@@ -171,17 +190,27 @@ impl BluetoothManager {
         *self.last_connect.lock().unwrap()
     }
 
+    /// Corrects who has connected last, until somebody connects again.
+    pub fn set_last_connected(&mut self, peer: Option<MacAddr6>) {
+        *self.last_connect.lock().unwrap() = peer;
+    }
+
     async fn start_iap2(&mut self) -> BluetoothResult<()> {
         let handle = tokio::runtime::Handle::current();
         let csm = self.csm.clone();
         let server = self.server;
 
         let last_connect = self.last_connect.clone();
+        let on_connection = self.on_connection.clone();
         self.bluez
             .as_mut()
             .unwrap()
             .register_iap2(server, move |conn| {
                 info!("New Bluetooth iAP2 conn from peer: {}", conn.peer);
+                if !on_connection(conn.peer) {
+                    info!("Not talking to {}, the user doesn't want it to connect", conn.peer);
+                    return;
+                }
 
                 last_connect.lock().unwrap().replace(conn.peer);
                 let socket = tokio::net::TcpStream::from_std(TcpStream::from(conn.socket));

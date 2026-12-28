@@ -88,6 +88,9 @@ impl InviteMonitor {
     }
 }
 
+/// Decides by its Bluetooth address whether to invite an iPhone.
+pub type InviteFilter = Arc<dyn Fn(Option<MacAddr6>) -> bool + Send + Sync>;
+
 /// Keeps sending CarPlay invites to iPhones, until the struct is dropped.
 pub struct CarPlayInviter {
     _bonjour: Bonjour,
@@ -97,13 +100,25 @@ pub struct CarPlayInviter {
 }
 
 impl CarPlayInviter {
-    pub fn new(iface: &str, mac_addr: MacAddr6, entry: BonjourEntryHandle, monitor: InviteMonitor) -> io::Result<Self> {
+    pub fn new(
+        iface: &str,
+        mac_addr: MacAddr6,
+        entry: BonjourEntryHandle,
+        monitor: InviteMonitor,
+        filter: InviteFilter,
+    ) -> io::Result<Self> {
         let bonjour = Bonjour::with_iface(iface, BonjourType::Ipv6AndIpv4)?;
-        Ok(Self::with_bonjour(&bonjour, mac_addr, entry, monitor))
+        Ok(Self::with_bonjour(&bonjour, mac_addr, entry, monitor, filter))
     }
 
-    pub fn with_bonjour(bonjour: &Bonjour, mac_addr: MacAddr6, entry: BonjourEntryHandle, monitor: InviteMonitor) -> Self {
-        let task = spawn(Self::work(bonjour.clone(), mac_addr, entry.clone(), monitor));
+    pub fn with_bonjour(
+        bonjour: &Bonjour,
+        mac_addr: MacAddr6,
+        entry: BonjourEntryHandle,
+        monitor: InviteMonitor,
+        filter: InviteFilter,
+    ) -> Self {
+        let task = spawn(Self::work(bonjour.clone(), mac_addr, entry.clone(), monitor, filter));
 
         Self {
             _bonjour: bonjour.clone(),
@@ -113,7 +128,7 @@ impl CarPlayInviter {
         }
     }
 
-    async fn work(bonjour: Bonjour, mac_addr: MacAddr6, entry: BonjourEntryHandle, monitor: InviteMonitor) {
+    async fn work(bonjour: Bonjour, mac_addr: MacAddr6, entry: BonjourEntryHandle, monitor: InviteMonitor, filter: InviteFilter) {
         const TIMEOUT: Duration = Duration::from_secs(3);
         const MAX_ATTEMPTS: usize = 5;
         const RETRY_DELAY: Duration = Duration::from_millis(1000);
@@ -127,10 +142,14 @@ impl CarPlayInviter {
 
         loop {
             let b = recv.borrow().clone();
-            // Forcefully select first phone for now
-            let phone = b.iter().next();
+            // Note that id is guaranteed to be a Bluetooth ID of the phone
+            let mut phones = b
+                .iter()
+                .map(|phone| (phone, phone.1.entry.data.id.parse().ok()));
+            // Forcefully select the first phone that may connect
+            let phone = phones.find(|(_, bt_mac)| filter(*bt_mac));
 
-            if let Some(phone) = phone {
+            if let Some((phone, bt_mac)) = phone {
                 // For some reason, iPhone often loses or discards our initial Bonjour advertisement
                 // and then invites get accepted but never result in any connections.
                 // This is easily reproducible if Wi-Fi connects before Bluetooth does,
@@ -142,8 +161,6 @@ impl CarPlayInviter {
                 let client = CarPlayCtrlClient::new(&phone.1.entry);
                 let hostname = &phone.1.entry.meta.hostname;
 
-                // Note that id is guaranteed to be a Bluetooth ID of the phone
-                let bt_mac = phone.1.entry.data.id.parse().ok();
                 for i in 0..MAX_ATTEMPTS {
                     debug!("Inviting client(attempt {}/{}): {:?}", i + 1, MAX_ATTEMPTS, hostname);
                     select! {

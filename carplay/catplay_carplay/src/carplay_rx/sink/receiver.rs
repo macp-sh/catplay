@@ -853,6 +853,7 @@ impl AirPlayReceiver {
 
         let data: InitialSetup = req.get_plist()?;
         debug!("Initial Setup: {data:?}");
+        self.sink.authorize(&data)?;
 
         if let Some(et) = data.et {
             // Fun fact about mirroring: iOS enforces FairPlay, but if you add HomeKit pairing to the mix...
@@ -941,16 +942,16 @@ impl AirPlayReceiver {
             self.close_pending_tx.clone(),
         ));
 
+        // The sink must not hear of a session that can't take place, or it would mistake it for the active one
+        let Some(lock) = self.shared.lock(handle.clone()) else {
+            warn!("Rejected incoming AirPlay connection, because session is already active!");
+            return Err(RtspError::Code(HttpStatus::NotEnoughBandwidth));
+        };
+
         self.sink.init(handle.clone())?;
         self.sink_had_init = true;
 
-        let lock = self.shared.lock(handle.clone());
-        if lock.is_none() {
-            warn!("Rejected incoming AirPlay connection, because session is already active!");
-            return Err(RtspError::Code(HttpStatus::NotEnoughBandwidth));
-        }
-
-        self.lock.replace(lock.unwrap());
+        self.lock.replace(lock);
 
         self.sink.on_initial_setup().await?;
 

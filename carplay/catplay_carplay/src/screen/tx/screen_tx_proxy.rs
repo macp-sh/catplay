@@ -97,6 +97,11 @@ impl ScreenTransmitProxy {
         !queue.closed && queue.frames >= self.max_queued_frames
     }
 
+    /// Accepts nothing but a keyframe next, as at the start. For when the frames come from another source from here on.
+    pub fn require_keyframe(&mut self) {
+        self.needs_keyframe = true;
+    }
+
     /// Waits until the session has taken a frame or closed. May return early, so check [Self::would_block] again.
     pub async fn frame_consumed(&mut self) {
         event_select!(self.notify_frame_consumed);
@@ -334,6 +339,19 @@ mod tests {
             sink.0,
             [ScreenOpCode::VideoConfig, ScreenOpCode::VideoFrame, ScreenOpCode::VideoFrame]
         );
+    }
+
+    #[tokio::test]
+    async fn required_keyframe_holds_back_other_frames() {
+        let (_session, mut proxy) = stream();
+        proxy.try_push_frame(frame(true)).unwrap();
+        proxy.require_keyframe();
+        assert!(matches!(
+            proxy.try_push_frame(frame(false)),
+            Err((ScreenTransmitError::NeedsKeyframe, _))
+        ));
+        proxy.try_push_frame(frame(true)).unwrap();
+        proxy.try_push_frame(frame(false)).unwrap();
     }
 
     /// The car session fails if a screen session ends by itself, so dropping the proxy must not end it.
