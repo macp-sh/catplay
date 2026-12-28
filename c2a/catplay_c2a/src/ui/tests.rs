@@ -27,7 +27,7 @@ fn phone(last: u8, name: &str, status: PhoneRowStatus) -> PhoneRow {
 
 fn main_view() -> MainView {
     MainView {
-        car_menu: "VW Menu".into(),
+        car_menu: "Car Menu".into(),
         connected: Some("Alex's iPhone".into()),
         phones: vec![
             phone(1, "Alex's iPhone", PhoneRowStatus::Connected),

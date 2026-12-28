@@ -35,7 +35,7 @@ impl User {
             width: 1264,
             height: 640,
             right_hand_drive,
-            menu: "VW Menu".into(),
+            menu: "Car Menu".into(),
         };
         let mut app = PhoneApp::new(car, "CatDongle".into(), true, now);
         app.set_phones(

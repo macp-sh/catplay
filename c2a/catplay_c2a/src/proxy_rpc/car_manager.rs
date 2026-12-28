@@ -108,7 +108,7 @@ impl CarManager {
             width: screen.width_pixels,
             height: screen.height_pixels,
             right_hand_drive: info.right_hand_drive.to_bool(),
-            menu: car_menu_name(info).into(),
+            menu: "Car Menu".into(),
         };
         log_touchscreens(&info.hid_devices);
         let night_mode = *info.night_mode.clone().unwrap_or_default();
@@ -844,16 +844,6 @@ fn to_hex(data: &[u8]) -> String {
     data.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-/// What to call the car's own menu. Suppliers put their own name first, so the brand can be in any of these.
-fn car_menu_name(info: &InfoMessageResponse) -> &'static str {
-    let label = info.oem_icon_label.as_deref().unwrap_or_default();
-    let is_volkswagen = [info.manufacturer.as_str(), info.model.as_str(), label]
-        .iter()
-        .flat_map(|name| name.split(|c: char| !c.is_alphanumeric()))
-        .any(|word| word.eq_ignore_ascii_case("VW") || word.eq_ignore_ascii_case("Volkswagen"));
-    if is_volkswagen { "VW Menu" } else { "Car Menu" }
-}
-
 /// Keeps only the main display while preserving the car's complete HID list.
 fn restrict_to_main_display(info: &mut InfoMessageResponse) {
     info.displays.truncate(1);
@@ -898,23 +888,6 @@ mod tests {
             assert_eq!((size(16), size(20)), (icon.width_pixels, icon.height_pixels));
             assert!(!icon.prerendered.to_bool());
         }
-    }
-
-    #[test]
-    fn car_menu_is_named_after_volkswagen_only() {
-        let name = |manufacturer: &str, model: &str, label: Option<&str>| {
-            car_menu_name(&InfoMessageResponse {
-                manufacturer: manufacturer.into(),
-                model: model.into(),
-                oem_icon_label: label.map(Into::into),
-                ..Default::default()
-            })
-        };
-        // What the MIB2.5 of a VW says
-        assert_eq!(name("HARMAN", "VW 3701", Some("Volkswagen")), "VW Menu");
-        assert_eq!(name("Volkswagen", "MIB3", None), "VW Menu");
-        assert_eq!(name("Mercedes-Benz", "MB_B-H-3", Some("Mercedes")), "Car Menu");
-        assert_eq!(name("Honda", "CVWX", None), "Car Menu");
     }
 
     /// Subset of the features offered by the iPhone in the logs of issue #40.
