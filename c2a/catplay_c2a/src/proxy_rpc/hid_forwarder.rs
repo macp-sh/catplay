@@ -44,6 +44,12 @@ impl HidForwarder {
         }
     }
 
+    /// Tells the iPhone that all fingers are gone, for when it gets no more touches while some may be down.
+    pub fn lift_fingers(&mut self) {
+        self.queue.lift_fingers();
+        self.pump();
+    }
+
     pub fn inflight_mut(&mut self) -> &mut FuturesOrdered<RtspFuture> {
         &mut self.inflight
     }
@@ -111,6 +117,32 @@ impl HidQueue {
             self.pending.pop_back();
         }
         self.pending.push_back(report);
+    }
+
+    fn lift_fingers(&mut self) {
+        let newest = |uuid: &String| {
+            let waiting = self
+                .pending
+                .iter()
+                .rev()
+                .find(|report| report.uuid == *uuid);
+            waiting.or_else(|| self.last_sent.get(uuid))
+        };
+        let lifted: Vec<_> = self
+            .layouts
+            .iter()
+            .filter_map(|(uuid, layout)| {
+                Some(CommandHidSendReport {
+                    uuid: uuid.clone(),
+                    hid_report: layout.lifted(newest(uuid)?.hid_report.as_ref())?.into(),
+                    // That of the last touch would be from the past
+                    timestamp: None,
+                })
+            })
+            .collect();
+        for report in lifted {
+            self.push(report);
+        }
     }
 
     /// True if the newest waiting report is a move that `report` makes redundant.
@@ -266,6 +298,28 @@ mod tests {
         }
 
         assert_eq!(drain(&mut queue), reports);
+    }
+
+    #[test]
+    fn fingers_are_lifted_where_they_were() {
+        let mut queue = queue();
+        queue.lift_fingers();
+        assert_eq!(drain(&mut queue), [], "never touched");
+
+        let up = CommandHidSendReport {
+            timestamp: None,
+            ..touch(false, 7)
+        };
+        // Whether the iPhone has got the touch already or not
+        queue.push(touch(true, 7));
+        queue.lift_fingers();
+        assert_eq!(drain(&mut queue), [touch(true, 7), up.clone()]);
+        queue.push(touch(true, 7));
+        drain(&mut queue);
+        queue.lift_fingers();
+        assert_eq!(drain(&mut queue), [up]);
+        queue.lift_fingers();
+        assert_eq!(drain(&mut queue), [], "lifted already");
     }
 
     /// Records what is sent and answers only when the test does.
