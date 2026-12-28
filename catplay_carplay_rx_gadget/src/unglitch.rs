@@ -87,6 +87,10 @@ impl Unglitcher {
         }
     }
 
+    pub fn config(&self) -> &UnglitchConfig {
+        &self.cfg
+    }
+
     /// Lifts a ban that an earlier process has left behind.
     pub async fn recover(&self) {
         let hostapd = self.cfg.hostapd.clone();
@@ -176,6 +180,33 @@ async fn take_off_wifi(cfg: UnglitchConfig, addrs: Vec<SocketAddr>, shared: AirP
             warn!("Unglitching has panicked: {err}");
             false
         }
+    }
+}
+
+/// Makes an iPhone leave our Wi-Fi, where it has no internet, once its session was ended on purpose.
+pub(crate) async fn send_away(cfg: UnglitchConfig, station: MacAddr6) {
+    /// Time for the end of the session to reach the iPhone
+    const DELAY: Duration = Duration::from_millis(500);
+
+    sleep(DELAY).await;
+    let hostapd = cfg.hostapd.clone();
+    let ban = spawn_blocking(move || {
+        let is_here = HostapdCtrl::connect(&hostapd)?
+            .stations()?
+            .contains(&station);
+        is_here
+            .then(|| StationBan::new(&hostapd, vec![station]))
+            .transpose()
+    })
+    .await;
+    match ban {
+        Ok(Ok(Some(ban))) => {
+            sleep(cfg.hold).await;
+            let _ = spawn_blocking(move || drop(ban)).await;
+        }
+        Ok(Ok(None)) => {}
+        Ok(Err(err)) => warn!("Can't take {station} off the Wi-Fi: {err}"),
+        Err(err) => warn!("Taking {station} off the Wi-Fi has panicked: {err}"),
     }
 }
 

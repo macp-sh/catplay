@@ -5,14 +5,16 @@ use catplay_carplay::{
     audio::{AudioPlayerBox, AudioRecorderBox, AudioStreamBasicDescription},
     carplay_rx::{AirPlayReceiverHandleRef, AirPlayReceiverSink},
     modes::AirPlayModeState,
-    msg::{AudioFormat, AudioType, Command, ControllerFeature, InfoMessageResponse, StreamType},
+    msg::{AudioFormat, AudioType, Command, ControllerFeature, InfoMessageResponse, InitialSetup, StreamType},
     rtsp_frame::{HttpStatus, RtspError, RtspResponse, RtspResult},
     screen::rx::ScreenReceiverSinkBox,
 };
+use catplay_carplay_rx_gadget::{PhoneControl, PhonePeer, PhoneSessionGuard};
 use catplay_carplay_tx_gadget::iap2_bridge::Iap2Bridge;
 use catplay_iap2_client::CsmSessionBox;
 use catplay_mfi::MfiDeficeRef;
 use catplay_util::{AsyncShutdown, EventReconciler, EventSleeper};
+use log::info;
 
 use crate::proxy_rpc::tx_adapter::TxAdapter;
 
@@ -21,6 +23,9 @@ pub struct CarPlayRxSession {
     iap2: Option<(Iap2Bridge, Option<MfiDeficeRef>)>,
     handle: Option<AirPlayReceiverHandleRef>,
     reject: bool,
+    phones: PhoneControl,
+    peer: Option<PhonePeer>,
+    session: Option<PhoneSessionGuard>,
 }
 
 impl CarPlayRxSession {
@@ -30,7 +35,16 @@ impl CarPlayRxSession {
             iap2: None,
             handle: None,
             reject: false,
+            phones: Default::default(),
+            peer: None,
+            session: None,
         }
+    }
+
+    /// Only lets in the iPhones that the user wants.
+    pub fn with_phone_control(mut self, phones: PhoneControl) -> Self {
+        self.phones = phones;
+        self
     }
 
     /// Offers the iPhone an iAP2 session that is connected to the one of the car.
@@ -45,6 +59,9 @@ impl CarPlayRxSession {
             iap2: None,
             handle: None,
             reject: true,
+            phones: Default::default(),
+            peer: None,
+            session: None,
         }
     }
 
@@ -62,6 +79,21 @@ impl CarPlayRxSession {
 
 #[async_trait]
 impl AirPlayReceiverSink for CarPlayRxSession {
+    fn authorize(&mut self, setup: &InitialSetup) -> RtspResult<()> {
+        let peer = PhonePeer {
+            bt_mac: setup.device_id.parse().ok(),
+            wifi_mac: setup.mac_address.parse().ok(),
+            name: setup.name.clone(),
+        };
+        if !self.phones.admits(peer.bt_mac) {
+            info!("Rejecting {peer:?}, the user doesn't want it to connect");
+            // The same as for an iPhone that finds another one connected
+            return Err(RtspError::Busy);
+        }
+        self.peer = Some(peer);
+        Ok(())
+    }
+
     fn init(&mut self, session: AirPlayReceiverHandleRef) -> RtspResult<()> {
         self.reject_if_needed()?;
         self.handle.replace(session.clone());
@@ -117,6 +149,7 @@ impl AirPlayReceiverSink for CarPlayRxSession {
     async fn on_initial_setup(&mut self) -> RtspResult<()> {
         self.reject_if_needed()?;
         // TODO check busy status
+        self.session = self.peer.take().map(|peer| self.phones.begin_session(peer));
         Ok(())
     }
 

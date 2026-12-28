@@ -8,19 +8,21 @@ use catplay_carplay::carplay_rx::{
     AirPlayReceiverHandleRef, AirPlayReceiverProfile, AirPlayReceiverSink,
     sink::{AirPlayServer, AirPlayServerShared},
 };
+use catplay_carplay::rtsp_frame::RtspError;
 use catplay_hap::HomekitStorageRef;
 use catplay_iap2_bt::{BluetoothError, BluetoothManager};
 use catplay_iap2_usb::{GadgetError, NcmHelper};
 use catplay_mfi::MfiDeficeRef;
 use catplay_util::{
-    AbortOnDropHandle, ArcBox, AsyncShutdown, EventSleeper, Reconcilable, Reconciler, deadline_after, event_select, sleep, spawn,
+    AbortOnDropHandle, ArcBox, AsyncShutdown, EventSleeper, Reconcilable, Reconciler, deadline_after, event_select, notify::Notify, sleep,
+    spawn,
 };
 use log::{debug, error, info, trace, warn};
 use macaddr::MacAddr6;
 
 use crate::{
-    CarPlayServerSession, CarPlaySessionIdentity,
-    unglitch::{UnglitchConfig, Unglitcher},
+    CarPlayServerSession, CarPlaySessionIdentity, PhoneCommand, PhoneControl,
+    unglitch::{UnglitchConfig, Unglitcher, send_away},
 };
 
 /// CarPlay HeadUnit (Wireless)
@@ -30,7 +32,8 @@ pub struct CarPlayWirelessGadget<T: AirPlayReceiverSink> {
     // Bluetooth manager
     bluetooth: Option<BluetoothManager>,
     last_bt_peer: Option<MacAddr6>,
-    last_bt_peer_task: Option<AbortOnDropHandle<()>>,
+    /// The iPhone that is being called over Bluetooth
+    last_bt_peer_task: Option<(MacAddr6, AbortOnDropHandle<()>)>,
     name: String,
 
     hci: String,
@@ -63,6 +66,13 @@ pub struct CarPlayWirelessGadget<T: AirPlayReceiverSink> {
 
     unglitcher: Unglitcher,
     new_identity: Option<CarPlaySessionIdentity>,
+
+    /// What the user wants
+    phones: PhoneControl,
+    phones_changed: Notify,
+    /// To be called as soon as no other iPhone is connected
+    call_next: Option<MacAddr6>,
+    send_away_task: Option<AbortOnDropHandle<()>>,
 }
 
 impl<T: AirPlayReceiverSink> CarPlayWirelessGadget<T> {
@@ -80,6 +90,7 @@ impl<T: AirPlayReceiverSink> CarPlayWirelessGadget<T> {
         channel: Option<u8>,
 
         bt_last_connect_cache_file: Option<&str>,
+        phones: PhoneControl,
         sink: impl Fn() -> T + Send + Sync + 'static,
     ) -> Reconciler<Self> {
         Reconciler::new(
@@ -109,6 +120,10 @@ impl<T: AirPlayReceiverSink> CarPlayWirelessGadget<T> {
                 burst_wakeups: false,
                 unglitcher: Unglitcher::new(UnglitchConfig::for_iface(iface)),
                 new_identity: None,
+                phones_changed: phones.changed(),
+                phones,
+                call_next: None,
+                send_away_task: None,
             },
             Ok(LocalState::Initial),
         )
@@ -230,9 +245,107 @@ impl<T: AirPlayReceiverSink> CarPlayWirelessGadget<T> {
         }
     }
 
+    fn apply_phone_commands(&mut self) {
+        self.phones.expire(Instant::now());
+        while let Some(command) = self.phones.take_command() {
+            match command {
+                PhoneCommand::Connect(mac) => {
+                    // Lets this one back onto the Wi-Fi, in case it was just sent away
+                    self.send_away_task.take();
+                    self.end_session(None);
+                    // It only becomes the last one that was connected once it is
+                    self.call_next = Some(mac);
+                }
+                PhoneCommand::Disconnect(target) => {
+                    self.end_session(target);
+                    self.call_next = None;
+                }
+                PhoneCommand::Forget(mac) => {
+                    let connected = self.phones.status().connected.and_then(|peer| peer.bt_mac);
+                    if connected == Some(mac) {
+                        self.end_session(None);
+                    }
+                    self.last_bt_peer_task.take_if(|(called, _)| *called == mac);
+                    self.call_next.take_if(|next| *next == mac);
+                    self.forget_bt_last_connect(mac);
+                }
+                PhoneCommand::Resume => {
+                    self.last_bt_peer_task.take();
+                    self.call_next = match self.find_active_session() {
+                        Some(_) => None,
+                        None => self.get_bt_last_connect().or(self.last_bt_peer),
+                    };
+                }
+            }
+        }
+    }
+
+    /// Ends the session on the user's request, and cuts off its iPhone as well as the other one.
+    fn end_session(&mut self, other: Option<MacAddr6>) {
+        self.last_bt_peer_task.take();
+        let peer = self.phones.status().connected;
+        if let Some(session) = self.find_active_session() {
+            session.close(RtspError::UserClosing);
+        }
+
+        let bt_macs = [peer.as_ref().and_then(|peer| peer.bt_mac), other];
+        for mac in bt_macs.into_iter().flatten() {
+            let hci = self.hci.clone();
+            spawn(async move {
+                // It is usually gone already, as iPhones only need Bluetooth to start a session
+                if let Err(err) = BluetoothManager::disconnect_iphone(&hci, mac).await {
+                    debug!("Bluetooth of {mac} was not disconnected: {err}");
+                }
+            })
+            .detach();
+        }
+        if let Some(station) = peer.and_then(|peer| peer.wifi_mac) {
+            let cfg = self.unglitcher.config().clone();
+            self.send_away_task = Some(spawn(send_away(cfg, station)));
+        }
+    }
+
+    /// An iPhone can also start a session without Bluetooth, if it is on our Wi-Fi already.
+    fn remember_session(&mut self) {
+        let connected = self.phones.status().connected.and_then(|peer| peer.bt_mac);
+        // One that was just dismissed is still leaving
+        let Some(mac) = connected.filter(|mac| self.phones.admits(Some(*mac))) else {
+            return;
+        };
+        self.last_bt_peer = Some(mac);
+        if let Some(bluetooth) = self.bluetooth.as_mut() {
+            bluetooth.set_last_connected(Some(mac));
+        }
+        self.cache_bt_last_connect(mac);
+    }
+
+    fn forget_bt_last_connect(&mut self, mac: MacAddr6) {
+        self.last_bt_peer.take_if(|last| *last == mac);
+        if self.get_bt_last_connect() == Some(mac)
+            && let Some(bluetooth) = self.bluetooth.as_mut()
+        {
+            bluetooth.set_last_connected(None);
+        }
+        if self.bt_last_connect_cached == Some(mac)
+            && let Some(file) = self.bt_last_connect_cache_file.as_ref()
+        {
+            match fs::remove_file(file) {
+                Err(err) if err.kind() != io::ErrorKind::NotFound => {
+                    warn!("Failed to remove Bluetooth last-connect cache file {file}: {err:?}");
+                }
+                _ => self.bt_last_connect_cached = None,
+            }
+        }
+    }
+
+    fn may_invite(&self) -> bool {
+        !self.invites_blocked && !self.phones.is_paused()
+    }
+
     /// Keeps calling the iPhone over Bluetooth until it answers.
-    fn page_iphone(hci: String, peer_mac: MacAddr6) -> AbortOnDropHandle<()> {
-        spawn(async move {
+    fn page_iphone(&mut self, peer_mac: MacAddr6) {
+        let hci = self.hci.clone();
+        let task = spawn(async move {
             const INVITE_DEADLINE: Duration = Duration::from_millis(60000);
             const INVITE_RETRY: Duration = Duration::from_millis(100);
             // After the first minute, keep paging at a lower duty cycle so a phone that
@@ -271,7 +384,8 @@ impl<T: AirPlayReceiverSink> CarPlayWirelessGadget<T> {
 
                 sleep(remaining.min(INVITE_RETRY)).await;
             }
-        })
+        });
+        self.last_bt_peer_task = Some((peer_mac, task));
     }
 
     fn find_active_session(&mut self) -> Option<AirPlayReceiverHandleRef> {
@@ -301,19 +415,23 @@ impl<T: AirPlayReceiverSink> AsyncShutdown for CarPlayWirelessGadget<T> {
 
         self.bluetooth.take();
         self.last_bt_peer_task.take();
+        self.send_away_task.take();
     }
 }
 
 impl<T: AirPlayReceiverSink> EventSleeper for CarPlayWirelessGadget<T> {
     async fn sleep(&mut self) -> Option<catplay_util::EventToken> {
-        event_select!(deadline_after(if self.burst_wakeups {
-            Duration::from_millis(50)
-        } else {
-            // AirPlay does not provide a callback when a session is released,
-            // so we periodically check find_active_session(). This fallback
-            // exists primarily to detect that session release.
-            Duration::from_millis(500)
-        }))
+        event_select!(
+            self.phones_changed,
+            deadline_after(if self.burst_wakeups {
+                Duration::from_millis(50)
+            } else {
+                // AirPlay does not provide a callback when a session is released,
+                // so we periodically check find_active_session(). This fallback
+                // exists primarily to detect that session release.
+                Duration::from_millis(500)
+            })
+        )
     }
 }
 
@@ -363,7 +481,17 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
         };
 
         self.load_bt_last_connect();
+        self.remember_session();
         self.sync_bt_last_connect();
+        self.apply_phone_commands();
+        if matches!(_status, LocalState::Inviting | LocalState::Passive)
+            && self.call_next.is_some()
+            && self.find_active_session().is_none()
+            && let Some(mac) = self.call_next.take()
+        {
+            info!("Calling iPhone {mac} as the user wants");
+            self.page_iphone(mac);
+        }
 
         // Healthcheck - AirPlay server
         if let Some(_server) = self.server.as_ref() {
@@ -418,7 +546,14 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
 
                 self.new_identity = Some(identity.clone());
                 let cb = move || CarPlayServerSession::new(mfi.clone(), identity.clone()).0;
-                let mut mgr = BluetoothManager::new(false, true, true, hci, cb);
+                let phones = self.phones.clone();
+                let mut mgr = BluetoothManager::new(false, true, true, hci, cb).with_connection_callback(move |mac| {
+                    let admitted = phones.admits(Some(mac));
+                    if admitted {
+                        phones.on_bluetooth_answer(mac);
+                    }
+                    admitted
+                });
                 mgr.start()
                     .await
                     .map_err(|e| LocalError::Bluetooth(e.into()))?;
@@ -511,6 +646,9 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
                     move || (sink)(),
                 );
 
+                let phones = self.phones.clone();
+                server.set_invite_filter(Arc::new(move |mac| phones.admits(mac)));
+
                 self.last_mac.replace(*mac);
                 self.unglitcher.recover().await;
                 server
@@ -522,7 +660,9 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
                     .map_err(|err| LocalError::Bonjour(err.into()))?;
                 self.server.replace(server);
 
-                if let Some(last_bt_peer) = self.last_bt_peer {
+                if let Some(last_bt_peer) = self.last_bt_peer
+                    && !self.phones.is_paused()
+                {
                     return LocalState::StartingLastConnect {
                         hci: self.hci.clone(),
                         mac: *mac,
@@ -531,19 +671,18 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
                     .into();
                 }
 
-                match self.invites_blocked {
-                    true => LocalState::Passive.into(),
-                    false => LocalState::Inviting.into(),
+                match self.may_invite() {
+                    true => LocalState::Inviting.into(),
+                    false => LocalState::Passive.into(),
                 }
             }
-            LocalState::StartingLastConnect { hci, peer_mac, .. } => {
+            LocalState::StartingLastConnect { peer_mac, .. } => {
                 if self.last_bt_peer_task.is_none() {
-                    self.last_bt_peer_task
-                        .replace(Self::page_iphone(hci.clone(), *peer_mac));
+                    self.page_iphone(*peer_mac);
                 }
-                match self.invites_blocked {
-                    true => LocalState::Passive.into(),
-                    false => LocalState::Inviting.into(),
+                match self.may_invite() {
+                    true => LocalState::Inviting.into(),
+                    false => LocalState::Passive.into(),
                 }
             }
             LocalState::Inviting {} => {
@@ -551,15 +690,15 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
                     return LocalState::Receiving.into();
                 }
 
+                if !self.may_invite() {
+                    return LocalState::Passive.into();
+                }
+
                 let Some(server) = self.server.as_mut() else {
                     return LocalError::UnexpectedState.into();
                 };
 
                 server.start_inviting();
-
-                if self.invites_blocked {
-                    return LocalState::Passive.into();
-                }
 
                 let now = Instant::now();
                 let invites = server.invites().accepted(now);
@@ -572,8 +711,7 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
                         .or(self.last_bt_peer)
                     {
                         info!("iPhone was off the Wi-Fi, calling it over Bluetooth at {mac}");
-                        self.last_bt_peer_task
-                            .replace(Self::page_iphone(self.hci.clone(), mac));
+                        self.page_iphone(mac);
                     }
                 }
 
@@ -592,8 +730,11 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
 
                 // The session just ended (e.g. the phone's Wi-Fi went away). The phone dropped its Bluetooth
                 // link when the session started, so nothing brings it back unless we page it again.
+                // If the user has ended it, they have also said what comes next.
                 if _status == &LocalState::Receiving
                     && self.find_active_session().is_none()
+                    && self.call_next.is_none()
+                    && !self.phones.is_paused()
                     && let Some(mac) = self.last_mac
                     && let Some(peer_mac) = self.get_bt_last_connect().or(self.last_bt_peer)
                 {
@@ -607,7 +748,7 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
                 }
 
                 match self.find_active_session() {
-                    None if self.invites_blocked => LocalState::Passive.into(),
+                    None if !self.may_invite() => LocalState::Passive.into(),
                     None => LocalState::Inviting.into(),
                     Some(_) => LocalState::Receiving.into(),
                 }
@@ -619,7 +760,7 @@ impl<T: AirPlayReceiverSink> Reconcilable for CarPlayWirelessGadget<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hostapd::fake::FakeHostapd;
+    use crate::{PhonePeer, hostapd::fake::FakeHostapd};
     use catplay_carplay::{
         carplay_rx::sink::{AirPlayReceiverHandleImpl, AirPlaySessionGuard},
         clock::TimingClient,
@@ -650,6 +791,7 @@ mod tests {
             true,
             None,
             Some(file),
+            PhoneControl::default(),
             || Sink,
         )
     }
@@ -796,5 +938,170 @@ mod tests {
         assert_eq!(gadget.bt_last_connect_cached, None);
 
         fs::remove_file(path).unwrap();
+    }
+
+    const A: MacAddr6 = MacAddr6::new(0xA, 0, 0, 0, 0, 1);
+    const B: MacAddr6 = MacAddr6::new(0xB, 0, 0, 0, 0, 2);
+
+    /// The iPhone that is being called over Bluetooth
+    fn called(gadget: &Reconciler<CarPlayWirelessGadget<Sink>>) -> Option<MacAddr6> {
+        let task = gadget.child().last_bt_peer_task.as_ref();
+        task.map(|(mac, _)| *mac)
+    }
+
+    /// A gadget that has a session with iPhone A, which uses the Wi-Fi as [PHONE].
+    async fn connected(hostapd: &FakeHostapd) -> (Reconciler<CarPlayWirelessGadget<Sink>>, impl Drop) {
+        let mut gadget = inviting(hostapd, Duration::from_secs(60));
+        gadget.child_mut().last_bt_peer = Some(A);
+        let peer = PhonePeer {
+            bt_mac: Some(A),
+            wifi_mac: Some(PHONE),
+            name: "A".into(),
+        };
+        let session = (start_session(&gadget), gadget.child().phones.begin_session(peer));
+        let _ = gadget.reconcile().await;
+        assert_eq!(gadget.state(), &Ok(LocalState::Receiving));
+
+        struct Session<T>(Option<T>);
+        impl<T> Drop for Session<T> {
+            fn drop(&mut self) {
+                self.0.take();
+            }
+        }
+        (gadget, Session(Some(session)))
+    }
+
+    #[tokio::test]
+    async fn switching_calls_the_new_iphone_once_the_old_one_is_gone() {
+        let hostapd = FakeHostapd::start(&[PHONE]);
+        let (mut gadget, session) = connected(&hostapd).await;
+        gadget.child().phones.connect(B);
+        run_for(&mut gadget, Duration::from_millis(100)).await;
+        assert!(gadget.child().last_bt_peer_task.is_none(), "too early");
+        drop(session);
+        run_for(&mut gadget, Duration::from_millis(100)).await;
+
+        assert_eq!(gadget.state(), &Ok(LocalState::Inviting));
+        assert_eq!(called(&gadget), Some(B));
+        assert_eq!(gadget.child().last_bt_peer, Some(A), "B hasn't connected yet");
+        run_for(&mut gadget, Duration::from_millis(400)).await;
+        assert_eq!(hostapd.denied(), [PHONE], "the old one stays on our Wi-Fi");
+        run_for(&mut gadget, Duration::from_millis(300)).await;
+        assert!(hostapd.denied().is_empty());
+    }
+
+    #[tokio::test]
+    async fn iphone_is_called_at_once_if_none_is_connected() {
+        let hostapd = FakeHostapd::start(&[]);
+        let path = std::env::temp_dir().join(format!("catplay-switch-{}", std::process::id()));
+        let mut gadget = inviting(&hostapd, Duration::from_secs(60));
+        gadget
+            .child_mut()
+            .set_bt_last_connect_cache_file(path.to_str().unwrap());
+        let _ = gadget.reconcile().await;
+        gadget.child().phones.connect(B);
+        tokio::time::timeout(Duration::from_millis(100), gadget.sleep())
+            .await
+            .expect("the decision has to wait");
+        let _ = gadget.reconcile().await;
+        assert_eq!(called(&gadget), Some(B));
+        assert!(!path.exists(), "it hasn't connected yet");
+
+        gadget.child().phones.disconnect(None);
+        let _ = gadget.reconcile().await;
+        assert!(gadget.child().last_bt_peer_task.is_none(), "still calling after it was cancelled");
+        assert_eq!(gadget.state(), &Ok(LocalState::Passive));
+
+        // This time it comes, and is remembered
+        gadget.child().phones.connect(B);
+        let peer = PhonePeer {
+            bt_mac: Some(B),
+            wifi_mac: None,
+            name: "B".into(),
+        };
+        let session = (start_session(&gadget), gadget.child().phones.begin_session(peer));
+        let _ = gadget.reconcile().await;
+        assert_eq!(fs::read_to_string(&path).unwrap(), format!("{B}\n"));
+
+        gadget.child().phones.forget(B);
+        let _ = gadget.reconcile().await;
+        let _ = gadget.reconcile().await;
+        assert!(!path.exists());
+        assert_eq!(gadget.child().last_bt_peer, None);
+        assert_eq!(gadget.child().bt_last_connect_cached, None);
+        drop(session);
+    }
+
+    #[tokio::test]
+    async fn iphone_before_is_called_again_if_the_new_one_does_not_come() {
+        let hostapd = FakeHostapd::start(&[]);
+        let (mut gadget, session) = connected(&hostapd).await;
+        gadget.child().phones.connect(B);
+        drop(session);
+        run_for(&mut gadget, Duration::from_millis(50)).await;
+        assert_eq!(called(&gadget), Some(B));
+
+        gadget
+            .child()
+            .phones
+            .expire(Instant::now() + Duration::from_secs(61));
+        run_for(&mut gadget, Duration::from_millis(50)).await;
+        assert_eq!(called(&gadget), Some(A));
+        assert_eq!(gadget.state(), &Ok(LocalState::Inviting));
+    }
+
+    #[tokio::test]
+    async fn deleting_another_iphone_keeps_the_session() {
+        let hostapd = FakeHostapd::start(&[PHONE]);
+        let (mut gadget, _session) = connected(&hostapd).await;
+        // B was the last one on Bluetooth, but A has the session
+        gadget.child_mut().last_bt_peer = Some(B);
+        gadget.child().phones.forget(B);
+        run_for(&mut gadget, Duration::from_millis(620)).await;
+        assert!(hostapd.commands().is_empty(), "A was thrown off the Wi-Fi");
+        assert_eq!(gadget.state(), &Ok(LocalState::Receiving));
+        assert!(gadget.child().phones.admits(Some(A)));
+    }
+
+    #[tokio::test]
+    async fn deleted_iphone_is_no_longer_called() {
+        let hostapd = FakeHostapd::start(&[]);
+        let mut gadget = inviting(&hostapd, Duration::from_secs(60));
+        gadget.child_mut().last_bt_peer = Some(B);
+        gadget.child_mut().page_iphone(B);
+        gadget.child().phones.forget(A);
+        let _ = gadget.reconcile().await;
+        assert_eq!(called(&gadget), Some(B));
+        gadget.child().phones.forget(B);
+        let _ = gadget.reconcile().await;
+        assert_eq!(called(&gadget), None);
+        assert_eq!(gadget.state(), &Ok(LocalState::Inviting), "others may still come");
+    }
+
+    #[tokio::test]
+    async fn disconnected_iphone_is_not_called_back_until_the_car_restarts() {
+        let hostapd = FakeHostapd::start(&[]);
+        let (mut gadget, session) = connected(&hostapd).await;
+        gadget.child().phones.disconnect(None);
+        let _ = gadget.reconcile().await;
+        drop(session);
+        run_for(&mut gadget, Duration::from_millis(100)).await;
+        assert_eq!(gadget.state(), &Ok(LocalState::Passive));
+        assert!(gadget.child().last_bt_peer_task.is_none());
+
+        gadget.child().phones.resume();
+        run_for(&mut gadget, Duration::from_millis(50)).await;
+        assert_eq!(gadget.state(), &Ok(LocalState::Inviting));
+        assert!(gadget.child().last_bt_peer_task.is_some());
+    }
+
+    #[tokio::test]
+    async fn session_that_ends_by_itself_leaves_the_wifi_alone() {
+        let hostapd = FakeHostapd::start(&[PHONE]);
+        let (mut gadget, session) = connected(&hostapd).await;
+        drop(session);
+        run_for(&mut gadget, Duration::from_millis(700)).await;
+        assert_eq!(gadget.state(), &Ok(LocalState::Inviting));
+        assert!(hostapd.commands().is_empty());
     }
 }

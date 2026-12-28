@@ -9,7 +9,7 @@ use catplay_carplay::{
     carplay_tx::{AirPlayTransmitterImpl, AirPlayTransmitterProxyRef, AirPlayTransmitterSessionError, TeardownGuard},
     rtsp_frame::RtspError,
 };
-use catplay_carplay_rx_gadget::{CarPlayWirelessGadget, CarPlayWirelessGadgetError, CarPlayWirelessGadgetState};
+use catplay_carplay_rx_gadget::{CarPlayWirelessGadget, CarPlayWirelessGadgetError, CarPlayWirelessGadgetState, PhoneControl};
 use catplay_carplay_tx_gadget::{
     client::{CarPlayUsbClientGadget, CarPlayUsbClientGadgetError, CarPlayUsbClientGadgetStatus},
     iap2_bridge::Iap2Bridge,
@@ -57,6 +57,7 @@ pub struct ProdGadget {
 
     last_tx: Arc<Mutex<Option<ProdGadgetSession>>>,
     iap2: Iap2Bridge,
+    phones: PhoneControl,
     burst_wakeups: bool,
 }
 
@@ -120,6 +121,7 @@ impl ProdGadget {
                 pending_transmitter: Default::default(),
                 last_tx: Default::default(),
                 iap2: Default::default(),
+                phones: Default::default(),
                 burst_wakeups: false,
             },
             Ok(ProdGadgetState::Initial),
@@ -253,10 +255,12 @@ impl Reconcilable for ProdGadget {
                 self.cfg.wpa,
                 self.cfg.channel,
                 Some(&self.cfg.bt_cache_file),
+                self.phones.clone(),
                 {
                     let car = self.last_tx.clone();
                     let iap2 = self.iap2.clone();
                     let mfi = self.cfg.mfi.clone();
+                    let phones = self.phones.clone();
 
                     move || {
                         let Some(car) = ProdGadgetSession::current(&car) else {
@@ -264,7 +268,9 @@ impl Reconcilable for ProdGadget {
                         };
 
                         let sess = TxAdapter::new(car.proxy_tx.clone());
-                        CarPlayRxSession::new(sess).with_iap2(iap2.clone(), mfi.clone())
+                        CarPlayRxSession::new(sess)
+                            .with_iap2(iap2.clone(), mfi.clone())
+                            .with_phone_control(phones.clone())
                     }
                 },
             ));
@@ -301,6 +307,7 @@ impl Reconcilable for ProdGadget {
             // pending_transmitter.replace(transmitter);
 
             let session = ProdGadgetSession::start(transmitter, self.cfg.persist_dir.clone()).await?;
+            self.phones.resume();
             self.last_tx.lock().unwrap().replace(session);
         }
 
