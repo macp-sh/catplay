@@ -28,23 +28,19 @@ fn phone(last: u8, name: &str, status: PhoneRowStatus) -> PhoneRow {
 fn main_view() -> MainView {
     MainView {
         car_menu: "Car Menu".into(),
-        connected: Some("Alex's iPhone".into()),
+        connected: Some("My iPhone".into()),
         phones: vec![
-            phone(1, "Alex's iPhone", PhoneRowStatus::Connected),
-            phone(2, "Partner's iPhone", PhoneRowStatus::Paired),
+            phone(1, "My iPhone", PhoneRowStatus::Connected),
+            phone(2, "iPhone", PhoneRowStatus::Paired),
             phone(3, "Work iPhone", PhoneRowStatus::Paired),
+            phone(4, "Partner's iPhone", PhoneRowStatus::Paired),
         ],
         page: 0,
         pages: 1,
-        footer: Footer {
-            wifi: Some("CatDongle, channel 36".into()),
-            celsius: Some(53),
-            free_mb: Some(88),
-        },
     }
 }
 
-/// More iPhones than fit, names that are too long, and nothing known about the dongle
+/// More iPhones than fit, and names that are too long
 fn crowded_view() -> MainView {
     MainView {
         car_menu: "Car Menu".into(),
@@ -52,14 +48,13 @@ fn crowded_view() -> MainView {
         phones: vec![
             phone(
                 1,
-                "Bartholomew's extraordinarily long iPhone 27 Pro Max name",
+                "Somebody's extraordinarily long iPhone 27 Pro Max name",
                 PhoneRowStatus::Disconnected,
             ),
-            phone(2, "Zoë’s iPhone", PhoneRowStatus::Paired),
+            phone(2, "Café’s iPhone", PhoneRowStatus::Paired),
         ],
         page: 1,
         pages: 3,
-        footer: Footer::default(),
     }
 }
 
@@ -81,13 +76,31 @@ fn connecting(user_initiated: bool) -> Screen {
     }
 }
 
+fn detail(name: &str, bluetooth_name: Option<&str>) -> PhoneDetail {
+    PhoneDetail {
+        name: name.into(),
+        bluetooth_name: bluetooth_name.map(Into::into),
+    }
+}
+
 fn delete_sheet() -> Screen {
     Screen::ConfirmDelete {
-        behind: main_view(),
-        device: "Partner's iPhone".into(),
+        behind: detail("Work iPhone", Some("iPhone")),
+        device: "Work iPhone".into(),
         is_connected: false,
     }
 }
+
+fn renaming(text: &str, layer: KeyLayer, shift: Shift) -> Screen {
+    Screen::RenamePhone(RenameView {
+        text: text.into(),
+        bluetooth_name: Some("iPhone".into()),
+        layer,
+        shift,
+    })
+}
+
+const LAYERS: [KeyLayer; 3] = [KeyLayer::Letters, KeyLayer::Numbers, KeyLayer::Symbols];
 
 fn screens() -> Vec<(&'static str, Screen)> {
     let bt_name = || "CatDongle".to_string();
@@ -114,6 +127,18 @@ fn screens() -> Vec<(&'static str, Screen)> {
         ),
         ("switching", connecting(true)),
         ("connecting", connecting(false)),
+        ("detail-renamed", Screen::PhoneDetail(detail("Work iPhone", Some("iPhone")))),
+        ("detail-unrenamed", Screen::PhoneDetail(detail("My iPhone", None))),
+        (
+            "detail-long",
+            Screen::PhoneDetail(detail(&"Extraordinarily long name ".repeat(4), Some(&"iPhone ".repeat(20)))),
+        ),
+        ("rename-abc", renaming("Guest iPhone", KeyLayer::Letters, Shift::Off)),
+        ("rename-caps", renaming("GUEST", KeyLayer::Letters, Shift::Locked)),
+        ("rename-123", renaming("Guest iPhone 2", KeyLayer::Numbers, Shift::Off)),
+        ("rename-sym", renaming("Guest iPhone #2", KeyLayer::Symbols, Shift::Off)),
+        ("rename-empty", renaming("", KeyLayer::Letters, Shift::On)),
+        ("rename-full", renaming(&"W".repeat(32), KeyLayer::Letters, Shift::Locked)),
         ("confirm-delete", delete_sheet()),
         ("confirm-reboot", Screen::ConfirmReboot { behind: main_view() }),
         ("rebooting", Screen::Rebooting),
@@ -180,8 +205,16 @@ fn buttons_are_on_the_display_large_enough_and_apart() {
 #[test]
 fn confirming_is_never_where_the_tap_that_asked_was() {
     let sheets = [
-        (delete_sheet(), Target::DeletePhone(mac(0))),
-        (Screen::ConfirmReboot { behind: main_view() }, Target::Reboot),
+        (
+            delete_sheet(),
+            Screen::PhoneDetail(detail("Work iPhone", None)),
+            Target::DeletePhone,
+        ),
+        (
+            Screen::ConfirmReboot { behind: main_view() },
+            Screen::Main(main_view()),
+            Target::Reboot,
+        ),
     ];
     for (width, height) in DISPLAYS {
         for right_hand_drive in [true, false] {
@@ -192,16 +225,16 @@ fn confirming_is_never_where_the_tap_that_asked_was() {
                 };
                 targets(&state, width, height)
             };
-            for (sheet, opener) in &sheets {
+            for (sheet, before, opener) in &sheets {
                 let (_, confirm) = targets_of(sheet.clone())
                     .into_iter()
                     .find(|(target, _)| *target == Target::ConfirmSheet)
                     .unwrap();
-                for (target, rect) in targets_of(Screen::Main(main_view())) {
-                    if std::mem::discriminant(&target) == std::mem::discriminant(opener) {
-                        assert!(!rect.intersects(&confirm), "{target:?} on {width}x{height}");
-                    }
-                }
+                let (_, rect) = targets_of(before.clone())
+                    .into_iter()
+                    .find(|(target, _)| target == opener)
+                    .unwrap();
+                assert!(!rect.intersects(&confirm), "{opener:?} on {width}x{height}");
             }
         }
     }
@@ -228,26 +261,127 @@ fn unavailable_buttons_can_not_be_tapped() {
     assert!(!has(connecting(false), Target::CancelConnecting));
 }
 
+/// Left and right edge of a button on the display that the screens are designed for
+fn edges(screen: &Screen, right_hand_drive: bool, wanted: Target) -> (f32, f32) {
+    let state = UiState {
+        right_hand_drive,
+        ..state(screen.clone())
+    };
+    let (_, rect) = targets(&state, 1264, 640)
+        .into_iter()
+        .find(|(target, _)| *target == wanted)
+        .unwrap_or_else(|| panic!("no {wanted:?} in {state}"));
+    (rect.x, rect.x + rect.w)
+}
+
 #[test]
 fn main_buttons_are_on_the_drivers_side() {
-    let x = |right_hand_drive| {
-        let state = UiState {
-            right_hand_drive,
-            ..state(Screen::Main(main_view()))
-        };
-        let targets = targets(&state, 1264, 640);
-        [Target::CarPlay, Target::PairNewPhone].map(|wanted| {
-            let (_, rect) = targets
-                .iter()
-                .find(|(target, _)| *target == wanted)
-                .unwrap();
-            (rect.x, rect.x + rect.w)
-        })
+    let main = Screen::Main(main_view());
+    let paged = Screen::Main(MainView { pages: 2, ..main_view() });
+    let pair = Screen::Pair {
+        bt_name: "CatDongle".into(),
     };
-    let [car_play, pair] = x(true);
-    assert_eq!((car_play, pair), ((1016.0, 1232.0), (32.0, 408.0)));
-    let mirrored = |(left, right): (f32, f32)| (1264.0 - right, 1264.0 - left);
-    assert_eq!(x(false), [mirrored(car_play), mirrored(pair)]);
+    let unrenamed = Screen::PhoneDetail(detail("My iPhone", None));
+    let rename = renaming("Guest", KeyLayer::Letters, Shift::Off);
+    for (screen, target, right_hand) in [
+        (&main, Target::CarPlay, (1016.0, 1232.0)),
+        (&main, Target::PairNewPhone, (32.0, 408.0)),
+        (&main, Target::PhoneInfo(mac(4)), (1120.0, 1232.0)),
+        (&main, Target::Phone(mac(4)), (456.0, 1120.0)),
+        (&paged, Target::PhoneInfo(mac(1)), (1028.0, 1140.0)),
+        (&paged, Target::NextPage, (1154.0, 1232.0)),
+        (&pair, Target::Back, (1144.0, 1244.0)),
+        (&unrenamed, Target::Back, (1144.0, 1244.0)),
+        (&rename, Target::Back, (1068.0, 1248.0)),
+    ] {
+        assert_eq!(edges(screen, true, target), right_hand, "{target:?}");
+        let mirrored = (1264.0 - right_hand.1, 1264.0 - right_hand.0);
+        assert_eq!(edges(screen, false, target), mirrored, "{target:?}");
+    }
+}
+
+#[test]
+fn keyboard_is_the_same_on_both_sides() {
+    let is_key = |target: &Target| {
+        matches!(
+            target,
+            Target::Key(_) | Target::Backspace | Target::Shift | Target::KeyLayer(_) | Target::SaveName
+        )
+    };
+    for display in DISPLAYS {
+        for layer in LAYERS {
+            let keys = |right_hand_drive| -> Vec<_> {
+                let state = UiState {
+                    right_hand_drive,
+                    ..state(renaming("Guest", layer, Shift::Off))
+                };
+                targets(&state, display.0, display.1)
+                    .into_iter()
+                    .filter(|(target, _)| is_key(target))
+                    .collect()
+            };
+            assert_eq!(keys(true), keys(false));
+            let characters: String = layer.rows().concat();
+            for character in characters.chars().chain([' ']) {
+                assert!(
+                    keys(true)
+                        .iter()
+                        .any(|(target, _)| *target == Target::Key(character))
+                );
+            }
+            assert_eq!(keys(true).len(), characters.chars().count() + 5);
+        }
+    }
+    let rename = renaming("Guest", KeyLayer::Letters, Shift::Off);
+    assert!(edges(&rename, false, Target::Key('q')).0 < edges(&rename, false, Target::Key('p')).0);
+}
+
+#[test]
+fn all_keys_have_a_glyph_in_every_weight() {
+    for font in assets::font_files() {
+        for layer in LAYERS {
+            for row in layer.rows() {
+                for text in [row.to_string(), row.to_uppercase()] {
+                    assert_eq!(
+                        catplay_fb::drawable_text(font, &text).as_deref(),
+                        Some(text.as_str()),
+                        "{UI_FONT_FAMILY}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Would also notice a glyph that exists but is empty.
+#[test]
+fn all_keys_show_something() {
+    let mut renderer = renderer((1264, 640));
+    for (layer, shift) in [
+        (KeyLayer::Letters, Shift::Off),
+        (KeyLayer::Letters, Shift::On),
+        (KeyLayer::Numbers, Shift::Off),
+        (KeyLayer::Symbols, Shift::Off),
+    ] {
+        let state = state(renaming("", layer, shift));
+        let picture = pixels(&mut renderer, &state);
+        let mut faces = Vec::new();
+        for (target, rect) in targets(&state, 1264, 640) {
+            if matches!(target, Target::Back) {
+                continue;
+            }
+            let (x, y) = ((rect.x + rect.w / 2.0) as usize, (rect.y + rect.h / 2.0) as usize);
+            // The middle of the key, where the light of the backdrop hardly changes
+            let face: Vec<bool> = (y - 30..y + 30)
+                .flat_map(|y| (x - 40..x + 40).map(move |x| (y * 1264 + x) * 4))
+                .map(|i| picture[i].abs_diff(picture[((y - 32) * 1264 + x) * 4]) > 60)
+                .collect();
+            let ink = face.iter().filter(|is_ink| **is_ink).count();
+            assert!((30..3000).contains(&ink), "{target:?} on {layer:?}: {ink} pixels");
+            assert!(!faces.contains(&face), "{target:?} on {layer:?} looks like another key");
+            faces.push(face);
+        }
+    }
 }
 
 #[test]
@@ -321,6 +455,46 @@ fn turning_the_spinner_is_the_same_as_drawing_everything() {
 }
 
 #[test]
+fn typing_is_the_same_as_drawing_everything() {
+    use KeyLayer::*;
+    let pressed = |screen, target| UiState {
+        pressed: Some(target),
+        ..state(screen)
+    };
+    let steps = [
+        state(renaming("", Letters, Shift::On)),
+        pressed(renaming("G", Letters, Shift::Off), Target::Key('g')),
+        state(renaming("G", Letters, Shift::Off)),
+        pressed(renaming("G", Letters, Shift::Off), Target::Back),
+        pressed(renaming("G", Letters, Shift::Off), Target::KeyLayer(Numbers)),
+        state(renaming("G", Numbers, Shift::Off)),
+        pressed(renaming("G2", Numbers, Shift::Off), Target::Key('2')),
+        state(renaming("G2", Symbols, Shift::Off)),
+        state(renaming("G2", Numbers, Shift::Off)),
+        state(renaming(&"W".repeat(32), Letters, Shift::Locked)),
+        pressed(renaming(&"W".repeat(32), Letters, Shift::Locked), Target::ClearText),
+        state(renaming("", Letters, Shift::Locked)),
+        pressed(renaming("", Letters, Shift::Locked), Target::Shift),
+        pressed(renaming("", Letters, Shift::Locked), Target::SaveName),
+        UiState {
+            right_hand_drive: false,
+            ..state(renaming("", Letters, Shift::On))
+        },
+        state(Screen::PhoneDetail(detail("My iPhone", None))),
+        state(renaming("", Letters, Shift::On)),
+    ];
+    for display in DISPLAYS {
+        let mut typing = renderer(display);
+        let mut drawing = renderer(display);
+        for step in &steps {
+            let picture = pixels(&mut typing, step);
+            drawing.redraw(step);
+            assert!(picture == drawing.framebuffer().rgba(), "{step} on {display:?}");
+        }
+    }
+}
+
+#[test]
 fn passkey_has_two_groups_of_three_digits() {
     assert_eq!(format_passkey(482917), "482 917");
     assert_eq!(format_passkey(42), "000 042");
@@ -329,7 +503,7 @@ fn passkey_has_two_groups_of_three_digits() {
 
 #[test]
 fn names_keep_what_the_font_can_draw() {
-    assert_eq!(display_name("Zoë’s iPhone 🚀").as_deref(), Some("Zoë’s iPhone"));
+    assert_eq!(display_name("Café’s iPhone 🚀").as_deref(), Some("Café’s iPhone"));
     assert_eq!(display_name("你好"), None);
     let used = "…’°,.?";
     assert_eq!(display_name(used).as_deref(), Some(used));
@@ -456,7 +630,7 @@ fn bench_screens() {
     };
     println!(
         "{:<18} {:>10} {:>10} {:>10} {:>10}",
-        "1264x640, ms", "first", "full", "spinner", "encode"
+        "1264x640, ms", "first", "full", "live", "encode"
     );
     for (name, screen) in screens() {
         let start = Instant::now();
@@ -468,18 +642,25 @@ fn bench_screens() {
         let (full, spinner, encode) = (renderer.clone(), renderer.clone(), renderer);
         let (one, other) = (state(screen.clone()), state(screen));
         let has_spinner = one.has_spinner();
+        let is_renaming = matches!(one.screen, Screen::RenamePhone(_));
         let full = median(Box::new(move |_| full.borrow_mut().redraw(&one)));
-        let spinner = has_spinner.then(|| {
+        // Turning the spinner, or pressing a key and letting go of it
+        let live = (has_spinner || is_renaming).then(|| {
             median(Box::new(move |round| {
-                let next = UiState {
-                    tick: (round % 8) as u8,
-                    ..other.clone()
-                };
+                let mut next = other.clone();
+                match &mut next.screen {
+                    Screen::RenamePhone(view) if round % 2 == 0 => {
+                        view.text.push('.');
+                        next.pressed = Some(Target::Key('.'));
+                    }
+                    Screen::RenamePhone(_) => {}
+                    _ => next.tick = (round % 8) as u8,
+                }
                 spinner.borrow_mut().update(next).unwrap();
             }))
         });
         let encode = median(Box::new(move |_| drop(encode.borrow_mut().encode().unwrap())));
-        let spinner = spinner.map_or("-".into(), |ms| format!("{ms:.3}"));
-        println!("{name:<18} {first:>10.3} {full:>10.3} {spinner:>10} {encode:>10.3}");
+        let live = live.map_or("-".into(), |ms| format!("{ms:.3}"));
+        println!("{name:<18} {first:>10.3} {full:>10.3} {live:>10} {encode:>10.3}");
     }
 }

@@ -33,6 +33,11 @@ pub fn load_fonts(renderer: &mut Renderer) -> Result<(), RenderError> {
         .try_for_each(|(id, data)| renderer.load_font(id, data))
 }
 
+#[cfg(test)]
+pub fn font_files() -> impl Iterator<Item = &'static [u8]> {
+    FONTS.iter().map(|(_, data)| *data)
+}
+
 /// Leaves out what the font can't draw, such as emoji. Returns `None` if nothing is left.
 pub fn display_name(name: &str) -> Option<String> {
     let (_, font) = FONTS[0];
@@ -83,23 +88,23 @@ impl Icon {
         1.8,
     );
     pub const REBOOT: Self = Self::line("M19.2 12a7.2 7.2 0 1 1-2.3-5.3M17.6 2.9v4.3h-4.3", 1.8);
-    pub const TRASH: Self = Self::line(
-        "M4.5 6.6h15M9.2 6.4V4.6a1 1 0 0 1 1-1h3.6a1 1 0 0 1 1 1v1.8M6.4 6.8l.8 12a1.7 1.7 0 0 0 1.7 1.6h6.2a1.7 1.7 0 0 0 1.7-1.6l.8-12M10.2 10.4l.3 6.4M13.8 10.4l-.3 6.4",
-        1.8,
-    );
     pub const BACK: Self = Self::line("M14.8 5l-7 7 7 7", 2.4);
     pub const UP: Self = Self::line("M5 15l7-7 7 7", 2.4);
     pub const DOWN: Self = Self::line("M5 9l7 7 7-7", 2.4);
     pub const CHECK: Self = Self::line("M6.4 12.6l3.7 3.7 7.6-8.4", 2.6);
-    pub const TEMPERATURE: Self = Self::line("M14 13.6V5a2 2 0 0 0-4 0v8.6a4 4 0 1 0 4 0zM12 9v7.4", 1.7);
-    pub const MEMORY: Self = Self::line(
-        "M6.5 6.5h11v11h-11zM9.5 3.5v3M14.5 3.5v3M9.5 17.5v3M14.5 17.5v3M3.5 9.5h3M3.5 14.5h3M17.5 9.5h3M17.5 14.5h3",
-        1.7,
+    pub const FORWARD: Self = Self::line("M9.2 5l7 7-7 7", 2.4);
+    /// Without the dot, which is too small for a line
+    pub const INFO: Self = Self::line("M12 2.8a9.2 9.2 0 1 0 0 18.4a9.2 9.2 0 1 0 0-18.4zM12 11v5.6", 1.7);
+    pub const CLEAR: Self = Self::line("M7.5 7.5l9 9M16.5 7.5l-9 9", 2.4);
+    pub const BACKSPACE: Self = Self::line(
+        "M9 5.5h10.2a1.8 1.8 0 0 1 1.8 1.8v9.4a1.8 1.8 0 0 1-1.8 1.8H9L3 12zM11.6 9.4l5.2 5.2M16.8 9.4l-5.2 5.2",
+        1.8,
     );
+    const SHIFT_PATH: &'static str = "M12 4.2l7.6 7.8h-4v6.6h-7.2V12h-4z";
+    pub const SHIFT: Self = Self::line(Self::SHIFT_PATH, 1.8);
+    pub const SHIFT_FILLED: Self = Self::solid(Self::SHIFT_PATH);
+    pub const CAPS_LOCK: Self = Self::line("M8.4 21.6h7.2", 2.2);
     pub const BLUETOOTH: Self = Self::solid(
         "M17.71 7.71L12 2h-1v7.59L6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 11 14.41V22h1l5.71-5.71-4.3-4.29 4.3-4.29zM13 5.83l1.88 1.88L13 9.59V5.83zm1.88 10.46L13 18.17v-3.76l1.88 1.88z",
-    );
-    pub const WIFI: Self = Self::solid(
-        "M1 9l2 2c4.97-4.97 13.03-4.97 18 0l2-2C16.93 2.93 7.08 2.93 1 9zm8 8l3 3 3-3c-1.65-1.66-4.34-1.66-6 0zm-4-4l2 2c2.76-2.76 7.24-2.76 10 0l2-2C15.14 9.14 8.87 9.14 5 13z",
     );
 }

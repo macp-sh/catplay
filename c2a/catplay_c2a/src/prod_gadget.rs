@@ -133,10 +133,6 @@ impl ProdGadget {
             persist_dir: cfg.persist_dir.clone(),
             hci: cfg.hci.clone(),
             bt_name: cfg.bt_name.clone(),
-            wifi: Some(match cfg.channel {
-                Some(channel) => format!("{}, channel {channel}", cfg.ssid),
-                None => cfg.ssid.clone(),
-            }),
             phones: phones.clone(),
             reboot: Arc::new(reboot_system),
         }

@@ -5,9 +5,10 @@ use std::time::{Duration, Instant};
 use catplay_carplay_rx_gadget::{PhonePeer, PhoneStatus};
 use macaddr::MacAddr6;
 
+use super::name_editor::NameEditor;
 use crate::{
     proxy_rpc::OverlayPeerState,
-    ui::{ConnectPhase, Footer, MainView, PhoneRow, PhoneRowStatus, Screen, Target, UiState, target_at},
+    ui::{ConnectPhase, MainView, PhoneDetail, PhoneRow, PhoneRowStatus, Screen, Target, UiState, target_at},
 };
 
 /// The car: what doesn't change during its session
@@ -23,7 +24,33 @@ pub struct CarTraits {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Phone {
     pub mac: MacAddr6,
-    pub name: String,
+    /// Given to it by the user
+    pub alias: Option<String>,
+    /// What it calls itself
+    pub bluetooth_name: Option<String>,
+}
+
+impl Phone {
+    /// One that hasn't been renamed
+    pub fn new(mac: MacAddr6, bluetooth_name: impl Into<String>) -> Self {
+        Self {
+            mac,
+            alias: None,
+            bluetooth_name: Some(bluetooth_name.into()),
+        }
+    }
+
+    pub fn name(&self) -> String {
+        let name = self.alias.as_ref().or(self.bluetooth_name.as_ref());
+        name.cloned().unwrap_or_else(|| self.mac.to_string())
+    }
+
+    fn detail(&self) -> PhoneDetail {
+        PhoneDetail {
+            name: self.name(),
+            bluetooth_name: self.bluetooth_name.clone().filter(|_| self.alias.is_some()),
+        }
+    }
 }
 
 /// An iPhone that asks to be paired
@@ -34,7 +61,7 @@ pub struct PairingPrompt {
     pub passkey: u32,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AppAction {
     /// Make sure that iPhones can find and pair with us.
     StartPairing,
@@ -46,6 +73,11 @@ pub enum AppAction {
     Disconnect(Option<MacAddr6>),
     /// Deletes the pairing.
     Forget(MacAddr6),
+    /// Without an alias, the iPhone goes by its own name again.
+    RenamePhone {
+        mac: MacAddr6,
+        alias: Option<String>,
+    },
     OpenCarMenu,
     Reboot,
 }
@@ -57,6 +89,8 @@ enum Page {
     /// Accepted, but it only counts once the iPhone has accepted as well.
     Pairing(Phone),
     Connecting(Phone),
+    Detail(Phone),
+    Rename(NameEditor),
     ConfirmDelete(Phone),
     ConfirmReboot,
     Rebooting,
@@ -73,7 +107,6 @@ pub struct PhoneApp {
     /// `None` until BlueZ has told
     phones: Option<Vec<Phone>>,
     pairing: Option<PairingPrompt>,
-    footer: Footer,
 
     /// The user wants to see the app even though an iPhone is connected.
     is_open: bool,
@@ -87,14 +120,19 @@ pub struct PhoneApp {
     finger: Option<(f32, f32)>,
     pressed: Option<Target>,
     ignore_taps_until: Option<Instant>,
+    /// When the key that is held down erases again
+    erase_at: Option<Instant>,
     reboot_at: Option<Instant>,
 
     actions: Vec<AppAction>,
 }
 
 impl PhoneApp {
-    /// A bump in the road must not confirm what was only just asked.
+    /// The second one of two quick taps, or a bump in the road, must not press what has only just appeared.
     const TAP_LOCK: Duration = Duration::from_millis(400);
+    /// How long to hold the key down before it goes on erasing
+    const ERASE_DELAY: Duration = Duration::from_millis(500);
+    const ERASE_INTERVAL: Duration = Duration::from_millis(120);
     pub const SPINNER_STEP: Duration = Duration::from_millis(250);
     /// Time for the car to show the last picture
     const REBOOT_DELAY: Duration = Duration::from_millis(650);
@@ -110,7 +148,6 @@ impl PhoneApp {
             link: Default::default(),
             phones: None,
             pairing: None,
-            footer: Default::default(),
             is_open: false,
             page: Page::Main,
             page_since: now,
@@ -119,6 +156,7 @@ impl PhoneApp {
             finger: None,
             pressed: None,
             ignore_taps_until: None,
+            erase_at: None,
             reboot_at: None,
             actions: Vec::new(),
         }
@@ -133,11 +171,12 @@ impl PhoneApp {
 
     pub fn set_night(&mut self, _night: bool) {}
 
-    pub fn set_footer(&mut self, footer: Footer) {
-        self.footer = footer;
-    }
-
     pub fn set_phones(&mut self, phones: Vec<Phone>) {
+        if let Page::Detail(shown) = &mut self.page
+            && let Some(phone) = phones.iter().find(|phone| phone.mac == shown.mac)
+        {
+            *shown = phone.clone();
+        }
         self.phones = Some(phones);
         self.list_page = self.list_page.min(self.page_count() - 1);
     }
@@ -227,6 +266,7 @@ impl PhoneApp {
         if self.reboot_at.take_if(|at| *at <= now).is_some() {
             self.actions.push(AppAction::Reboot);
         }
+        self.repeat_erasing(now);
         std::mem::take(&mut self.actions)
     }
 
@@ -239,7 +279,10 @@ impl PhoneApp {
                 let steps = self.spinner_steps(now) + 1;
                 self.page_since + Self::SPINNER_STEP * steps
             });
-        turn.into_iter().chain(self.reboot_at).min()
+        turn.into_iter()
+            .chain(self.reboot_at)
+            .chain(self.erase_at)
+            .min()
     }
 
     fn spinner_steps(&self, now: Instant) -> u32 {
@@ -300,12 +343,12 @@ impl PhoneApp {
                 bt_name: self.bt_name.clone(),
             },
             Page::Pairing(phone) => Screen::Connecting {
-                device: phone.name.clone(),
+                device: phone.name(),
                 phase: ConnectPhase::Pairing,
                 user_initiated: true,
             },
             Page::Connecting(phone) => Screen::Connecting {
-                device: phone.name.clone(),
+                device: phone.name(),
                 phase: match &self.link {
                     link if self.connected_mac() == Some(phone.mac) && link.target.is_none() => ConnectPhase::CarPlay,
                     link if link.target_answered => ConnectPhase::Wifi,
@@ -313,9 +356,11 @@ impl PhoneApp {
                 },
                 user_initiated: true,
             },
+            Page::Detail(phone) => Screen::PhoneDetail(phone.detail()),
+            Page::Rename(editor) => Screen::RenamePhone(editor.view()),
             Page::ConfirmDelete(phone) => Screen::ConfirmDelete {
-                behind: self.main(),
-                device: phone.name.clone(),
+                behind: phone.detail(),
+                device: phone.name(),
                 is_connected: self.connected_mac() == Some(phone.mac),
             },
             Page::ConfirmReboot => Screen::ConfirmReboot { behind: self.main() },
@@ -337,7 +382,7 @@ impl PhoneApp {
                     _ => PhoneRowStatus::Paired,
                 },
                 mac: phone.mac,
-                name: phone.name,
+                name: phone.name(),
             })
             .collect();
         MainView {
@@ -346,7 +391,6 @@ impl PhoneApp {
             phones,
             page: self.list_page,
             pages: self.page_count(),
-            footer: self.footer.clone(),
         }
     }
 
@@ -356,10 +400,7 @@ impl PhoneApp {
         if self.phones.is_none()
             && let Some(mac) = self.connected_mac()
         {
-            phones.push(Phone {
-                mac,
-                name: self.connected_name(),
-            });
+            phones.push(Phone::new(mac, self.connected_name()));
         }
         phones
     }
@@ -387,7 +428,7 @@ impl PhoneApp {
             .connected_mac()
             .and_then(|mac| self.phones.iter().flatten().find(|phone| phone.mac == mac));
         match (paired, self.connected()) {
-            (Some(phone), _) => phone.name.clone(),
+            (Some(phone), _) => phone.name(),
             (None, Some(peer)) if !peer.name.is_empty() => peer.name.clone(),
             _ => "iPhone".into(),
         }
@@ -400,6 +441,7 @@ impl PhoneApp {
             let is_first = self.finger.replace((x, y)).is_none();
             if is_first && !self.ignores_taps(now) {
                 self.pressed = self.target_at(x, y, now);
+                self.start_typing(now);
             }
             return;
         }
@@ -409,10 +451,43 @@ impl PhoneApp {
             return;
         };
         if let Some(pressed) = self.pressed.take()
+            && !Self::types_when_pressed(pressed)
             && !self.ignores_taps(now)
             && self.target_at(x, y, now) == Some(pressed)
         {
             self.activate(pressed, now);
+        }
+    }
+
+    /// These don't wait for the finger to leave. Together with the pressed key, the picture then already shows what was
+    /// typed, and the next one takes the dongle a while.
+    fn types_when_pressed(target: Target) -> bool {
+        matches!(target, Target::Key(_) | Target::Backspace)
+    }
+
+    fn start_typing(&mut self, now: Instant) {
+        let Some(target) = self
+            .pressed
+            .filter(|target| Self::types_when_pressed(*target))
+        else {
+            return;
+        };
+        self.activate(target, now);
+        self.erase_at = (target == Target::Backspace).then(|| now + Self::ERASE_DELAY);
+    }
+
+    fn repeat_erasing(&mut self, now: Instant) {
+        if self.erase_at.take_if(|at| *at <= now).is_none() {
+            return;
+        }
+        let target = self.finger.and_then(|(x, y)| self.target_at(x, y, now));
+        if self.pressed == Some(Target::Backspace)
+            && target == self.pressed
+            && let Page::Rename(editor) = &mut self.page
+            && !editor.is_empty()
+        {
+            editor.erase();
+            self.erase_at = Some(now + Self::ERASE_INTERVAL);
         }
     }
 
@@ -440,9 +515,7 @@ impl PhoneApp {
     }
 
     fn show(&mut self, page: Page, now: Instant) {
-        if matches!(page, Page::ConfirmDelete(_) | Page::ConfirmReboot) {
-            self.ignore_taps_until = Some(now + Self::TAP_LOCK);
-        }
+        self.ignore_taps_until = Some(now + Self::TAP_LOCK);
         self.page = page;
         self.page_since = now;
         self.release_finger();
@@ -454,7 +527,7 @@ impl PhoneApp {
         let name = prompt.name.unwrap_or_else(|| "iPhone".into());
         let page = prompt
             .mac
-            .map_or(Page::Main, |mac| Page::Pairing(Phone { mac, name }));
+            .map_or(Page::Main, |mac| Page::Pairing(Phone::new(mac, name)));
         self.show(page, now);
     }
 
@@ -466,6 +539,26 @@ impl PhoneApp {
 
     fn find_phone(&self, mac: MacAddr6) -> Option<Phone> {
         self.all_phones().into_iter().find(|phone| phone.mac == mac)
+    }
+
+    /// Shows the new name at once. If BlueZ doesn't take it, the old one is back with its next list.
+    fn rename(&mut self, editor: NameEditor, now: Instant) {
+        let phone = Phone {
+            alias: editor.alias(),
+            ..editor.phone().clone()
+        };
+        self.actions.push(AppAction::RenamePhone {
+            mac: phone.mac,
+            alias: phone.alias.clone(),
+        });
+        let mut phones = self.all_phones();
+        if let Some(known) = phones.iter_mut().find(|other| other.mac == phone.mac) {
+            *known = phone.clone();
+        }
+        // As BlueZ's list will be
+        phones.sort_by_cached_key(|phone| (phone.name().to_lowercase(), phone.mac));
+        self.set_phones(phones);
+        self.show(Page::Detail(phone), now);
     }
 
     fn activate(&mut self, target: Target, now: Instant) {
@@ -492,14 +585,31 @@ impl PhoneApp {
                     self.connect(phone, now);
                 }
             }
-            Target::DeletePhone(mac) => {
+            Target::PhoneInfo(mac) => {
                 if let Some(phone) = self.find_phone(mac) {
-                    self.show(Page::ConfirmDelete(phone), now);
+                    self.show(Page::Detail(phone), now);
+                }
+            }
+            Target::RenamePhone => {
+                if let Page::Detail(phone) = &self.page {
+                    self.show(Page::Rename(NameEditor::new(phone.clone())), now);
+                }
+            }
+            Target::DeletePhone => {
+                if let Page::Detail(phone) = &self.page {
+                    self.show(Page::ConfirmDelete(phone.clone()), now);
                 }
             }
             Target::PreviousPage => self.list_page = self.list_page.saturating_sub(1),
             Target::NextPage => self.list_page = (self.list_page + 1).min(self.page_count() - 1),
-            Target::Back | Target::CancelSheet | Target::Welcome => self.show(Page::Main, now),
+            Target::Back | Target::CancelSheet | Target::Welcome => {
+                let page = match &self.page {
+                    Page::Rename(editor) => Page::Detail(editor.phone().clone()),
+                    Page::ConfirmDelete(phone) => Page::Detail(phone.clone()),
+                    _ => Page::Main,
+                };
+                self.show(page, now);
+            }
             Target::AcceptPin => self.accept_pairing(now),
             Target::RejectPin => {
                 self.pairing = None;
@@ -531,6 +641,21 @@ impl PhoneApp {
                 }
                 _ => {}
             },
+            Target::SaveName => {
+                if let Page::Rename(editor) = self.page.clone() {
+                    self.rename(editor, now);
+                }
+            }
+            Target::Key(_) | Target::Backspace | Target::Shift | Target::KeyLayer(_) | Target::ClearText => {
+                let Page::Rename(editor) = &mut self.page else { return };
+                match target {
+                    Target::Key(key) => editor.type_key(key),
+                    Target::Backspace => editor.erase(),
+                    Target::Shift => editor.tap_shift(now),
+                    Target::KeyLayer(layer) => editor.show_layer(layer),
+                    _ => editor.clear(),
+                }
+            }
         }
     }
 }

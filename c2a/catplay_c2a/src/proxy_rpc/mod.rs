@@ -9,6 +9,7 @@ mod iap2_sim;
 #[cfg(test)]
 pub(crate) mod loopback_sim;
 mod modes_arbiter;
+mod name_editor;
 mod overlay_default;
 mod overlay_manager;
 mod phone_app;

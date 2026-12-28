@@ -24,8 +24,24 @@ use crate::{
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PairedDevice {
     pub mac: MacAddr6,
+    /// What to call it: the alias, or else what it calls itself, or else its address
     pub name: String,
+    /// What it calls itself
+    pub bluetooth_name: Option<String>,
     pub connected: bool,
+}
+
+impl PairedDevice {
+    /// The name that the user has given to it.
+    ///
+    /// BlueZ always has an alias: without one of its own, a device goes by its name, or by its address with dashes.
+    pub fn alias(&self) -> Option<&str> {
+        let is_default = match &self.bluetooth_name {
+            Some(name) => self.name == *name,
+            None => self.name.replace('-', ":").parse() == Ok(self.mac),
+        };
+        (!is_default).then_some(self.name.as_str())
+    }
 }
 
 /// What org.freedesktop.DBus.ObjectManager returns: properties by object and interface
@@ -126,15 +142,19 @@ fn paired_devices(objects: &ManagedObjects, adapter: &str) -> Vec<PairedDevice> 
             let (hci, mac) = bluez_parse_path(path)?;
             let mac: MacAddr6 = mac.parse().ok()?;
             let device = interfaces.get("org.bluez.Device1")?;
-            let text = |key| prop_cast::<String>(device, key).filter(|name| !name.trim().is_empty());
+            let text = |key| {
+                let text = prop_cast::<String>(device, key)?.trim();
+                (!text.is_empty()).then(|| text.to_string())
+            };
+            let bluetooth_name = text("Name");
             // Services of a device have paths of their own below that of the device
             let is_device = path.matches('/').count() == 4;
             (hci == adapter && is_device && flag(device, "Paired")).then(|| PairedDevice {
                 mac,
                 name: text("Alias")
-                    .or_else(|| text("Name"))
-                    .cloned()
+                    .or_else(|| bluetooth_name.clone())
                     .unwrap_or_else(|| mac.to_string()),
+                bluetooth_name,
                 connected: flag(device, "Connected"),
             })
         })
@@ -496,6 +516,20 @@ impl BluezManager {
         Ok(paired_devices(&objects, adapter))
     }
 
+    /// Gives a paired device a name of our own, which BlueZ keeps. An empty one goes back to what the device calls itself.
+    pub async fn set_device_alias(&self, adapter: &str, mac: MacAddr6, alias: &str) -> BluezResult<()> {
+        let conn = Self::open_client_connection().await?;
+        let proxy = Proxy::new("org.bluez", device_path(adapter, mac), Duration::from_secs(10), conn.conn.clone());
+        let set: Result<(), dbus::Error> = proxy
+            .method_call(
+                "org.freedesktop.DBus.Properties",
+                "Set",
+                ("org.bluez.Device1", "Alias", Self::variant(alias.to_string())),
+            )
+            .await;
+        Ok(set?)
+    }
+
     /// Waits until pairing with a device is complete. Returns false if it isn't within this time.
     ///
     /// Accepting is not enough, as the other side has to do so as well.
@@ -581,11 +615,11 @@ mod tests {
             ("/org/bluez/hci0", adapter),
             (
                 "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_01",
-                device(Some("iPhone"), Some("Bob's iPhone"), true, true),
+                device(Some("iPhone"), Some("Work iPhone"), true, true),
             ),
             (
                 "/org/bluez/hci0/dev_00_00_00_00_00_02",
-                device(Some("Anna's iPhone"), Some(" "), true, false),
+                device(Some("Family iPhone "), Some(" "), true, false),
             ),
             ("/org/bluez/hci0/dev_00_00_00_00_00_03", device(None, None, true, false)),
             (
@@ -606,20 +640,45 @@ mod tests {
         .map(|(path, interfaces)| (dbus::Path::from(path), interfaces))
         .collect();
 
-        let paired = |last, name: &str| PairedDevice {
+        let paired = |last, name: &str, bluetooth_name: Option<&str>| PairedDevice {
             mac: MacAddr6::new(0, 0, 0, 0, 0, last),
             name: name.into(),
+            bluetooth_name: bluetooth_name.map(Into::into),
             connected: false,
         };
         let connected = PairedDevice {
             mac: MacAddr6::new(0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0x01),
-            name: "Bob's iPhone".into(),
+            name: "Work iPhone".into(),
+            bluetooth_name: Some("iPhone".into()),
             connected: true,
         };
         assert_eq!(
             paired_devices(&objects, "hci0"),
-            [paired(3, "00:00:00:00:00:03"), paired(2, "Anna's iPhone"), connected]
+            [
+                paired(3, "00:00:00:00:00:03", None),
+                paired(2, "Family iPhone", Some("Family iPhone")),
+                connected
+            ]
         );
+    }
+
+    #[test]
+    fn alias_is_only_what_the_user_has_chosen() {
+        let path = "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_01";
+        let alias = |name, alias| {
+            let objects = HashMap::from([(dbus::Path::from(path), device(name, alias, true, false))]);
+            paired_devices(&objects, "hci0")[0]
+                .alias()
+                .map(str::to_string)
+        };
+        // What BlueZ says as long as there is none
+        assert_eq!(alias(Some("iPhone"), Some("iPhone")), None);
+        assert_eq!(alias(Some("iPhone "), Some("iPhone ")), None);
+        assert_eq!(alias(None, Some("AA-BB-CC-DD-EE-01")), None);
+        assert_eq!(alias(None, None), None);
+
+        assert_eq!(alias(Some("iPhone"), Some("Work iPhone")).as_deref(), Some("Work iPhone"));
+        assert_eq!(alias(None, Some("Work iPhone")).as_deref(), Some("Work iPhone"));
     }
 
     #[test]

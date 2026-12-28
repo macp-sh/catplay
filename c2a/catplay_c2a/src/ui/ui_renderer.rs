@@ -12,7 +12,7 @@ use catplay_intra::{IntraEncoder, IntraError};
 use catplay_tracing_macro::trace_time;
 use log::{info, warn};
 
-use super::{Spinner, UI_FONT_FAMILY, UiState, assets, draw};
+use super::{Live, UI_FONT_FAMILY, UiState, assets, draw};
 
 pub struct UiRenderer {
     width: i32,
@@ -21,8 +21,8 @@ pub struct UiRenderer {
     dpi: f32,
     fb: Renderer,
     headers: BytesMut,
-    /// What the framebuffer shows, and its spinner
-    drawn: Option<(UiState, Option<Spinner>)>,
+    /// What the framebuffer shows, and what can change without drawing all of it
+    drawn: Option<(UiState, Option<Live>)>,
     persist_dir: Option<PathBuf>,
 }
 
@@ -55,18 +55,16 @@ impl UiRenderer {
         })
     }
 
-    /// Turning the spinner leaves the rest of the picture alone.
+    /// Turning the spinner and typing leave the rest of the picture alone.
     #[trace_time(debug)]
     pub fn update(&mut self, state: UiState) -> UiResult<()> {
-        let spinner = match self.drawn.take() {
-            Some((drawn, spinner)) if drawn == state => spinner,
-            Some((drawn, Some(spinner))) if drawn.differs_only_in_tick(&state) => {
-                spinner.turn(&mut self.fb, state.tick);
-                Some(spinner)
-            }
-            _ => draw(&mut self.fb, &state, self.width as u32, self.height as u32)?,
+        let (width, height) = (self.width as u32, self.height as u32);
+        let live = match self.drawn.take() {
+            Some((drawn, live)) if drawn == state => live,
+            Some((drawn, Some(live))) if live.update(&mut self.fb, &drawn, &state, width, height)? => Some(live),
+            _ => draw(&mut self.fb, &state, width, height)?,
         };
-        self.drawn = Some((state, spinner));
+        self.drawn = Some((state, live));
         Ok(())
     }
 

@@ -1,6 +1,6 @@
 use std::{
     collections::HashMap,
-    fs, io,
+    io,
     path::PathBuf,
     process::Command,
     sync::Arc,
@@ -20,7 +20,7 @@ use super::{
 };
 use crate::{
     proxy_rpc::{OverlayPeerState, OverlayPolicy},
-    ui::{Footer, UiState, display_name},
+    ui::{UiState, display_name},
 };
 
 /// Restarts the dongle. Only returns if that fails, or shortly before it happens.
@@ -41,8 +41,6 @@ pub struct AppContext {
     pub hci: String,
     /// What iPhones call us in their Bluetooth settings
     pub bt_name: String,
-    /// Describes our Wi-Fi to the user.
-    pub wifi: Option<String>,
     pub phones: PhoneControl,
     pub reboot: RebootAction,
 }
@@ -53,7 +51,6 @@ impl Default for AppContext {
             persist_dir: None,
             hci: "hci0".into(),
             bt_name: "CatPlay".into(),
-            wifi: None,
             phones: Default::default(),
             reboot: Arc::new(|_| Err(io::ErrorKind::Unsupported.into())),
         }
@@ -90,6 +87,43 @@ struct Touch {
     /// The screen has changed hands meanwhile, so the rest is for nobody.
     is_lost: bool,
 }
+
+/// A change to a pairing, for BlueZ to keep
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PairingEdit {
+    Delete(MacAddr6),
+    /// Without an alias, the iPhone goes by its own name again.
+    Rename(MacAddr6, Option<String>),
+}
+
+impl PairingEdit {
+    /// What the list of iPhones will be once BlueZ has done this
+    fn preview(&self, phones: &mut Vec<Phone>) {
+        match self {
+            Self::Delete(mac) => phones.retain(|phone| phone.mac != *mac),
+            Self::Rename(mac, alias) => {
+                for phone in phones.iter_mut().filter(|phone| phone.mac == *mac) {
+                    phone.alias = alias.clone();
+                }
+            }
+        }
+    }
+
+    async fn perform(self, mgr: &BluezManager, hci: &str) {
+        let result = match &self {
+            Self::Delete(mac) => mgr.remove_device(hci, *mac).await,
+            Self::Rename(mac, alias) => {
+                mgr.set_device_alias(hci, *mac, alias.as_deref().unwrap_or_default())
+                    .await
+            }
+        };
+        match result {
+            Ok(()) => info!("Changed the pairing: {self:?}"),
+            Err(err) => warn!("Failed to change the pairing: {self:?}: {err}"),
+        }
+    }
+}
+
 /// Runs [PhoneApp]: tells it what happens, and does what it wants.
 pub struct OverlayPolicyDefault {
     context: AppContext,
@@ -101,11 +135,10 @@ pub struct OverlayPolicyDefault {
     phones: LazyAsync<BluezResult<Vec<PairedDevice>>>,
     is_querying_phones: bool,
     phones_due: Instant,
-    /// Pairings that the next query has to delete first
-    to_delete: Vec<MacAddr6>,
+    /// What the next query has to do first
+    edits: Vec<PairingEdit>,
     /// Whether the iPhone that was accepted last has been paired
     pairing: LazyAsync<BluezResult<bool>>,
-    footer_due: Instant,
     reboot: LazyAsync<io::Result<()>>,
     /// When to force the reboot, as an orderly one should be long over
     force_reboot_at: Option<Instant>,
@@ -114,7 +147,6 @@ pub struct OverlayPolicyDefault {
 
 impl OverlayPolicyDefault {
     const PHONES_REFRESH: Duration = Duration::from_secs(3);
-    const FOOTER_REFRESH: Duration = Duration::from_secs(10);
     /// iPhones ask their user for about half a minute.
     const PAIRING_TIMEOUT: Duration = Duration::from_secs(45);
     const REBOOT_TIMEOUT: Duration = Duration::from_secs(8);
@@ -142,9 +174,8 @@ impl OverlayPolicyDefault {
             phones: Default::default(),
             is_querying_phones: false,
             phones_due: now,
-            to_delete: Vec::new(),
+            edits: Vec::new(),
             pairing: Default::default(),
-            footer_due: now,
             reboot: Default::default(),
             force_reboot_at: None,
             wants_car_menu: false,
@@ -176,21 +207,18 @@ impl OverlayPolicyDefault {
         self.bluez.as_ref().as_ref()?.get_pairing_request()
     }
 
-    /// Asks BlueZ for the paired iPhones, once it has deleted those that the user doesn't want any more.
+    /// Asks BlueZ for the paired iPhones, once it has deleted and renamed them as the user wants.
     ///
-    /// Must not be called while it is busy with that, as starting over would lose its answer and maybe the deletion.
+    /// Must not be called while it is busy with that, as starting over would lose its answer and maybe an edit.
     fn query_phones(&mut self, now: Instant) {
         let hci = self.context.hci.clone();
-        let to_delete = std::mem::take(&mut self.to_delete);
+        let edits = std::mem::take(&mut self.edits);
         self.is_querying_phones = true;
         self.phones_due = now + Self::PHONES_REFRESH;
         self.phones.reset(move || async move {
             let mgr = BluezManager::new();
-            for mac in to_delete {
-                match mgr.remove_device(&hci, mac).await {
-                    Ok(()) => info!("Deleted the pairing with {mac}"),
-                    Err(err) => error!("Failed to delete the pairing with {mac}: {err}"),
-                }
+            for edit in edits {
+                edit.perform(&mgr, &hci).await;
             }
             mgr.list_paired_devices(&hci).await
         });
@@ -236,8 +264,9 @@ impl OverlayPolicyDefault {
             AppAction::Disconnect(mac) => self.context.phones.disconnect(mac),
             AppAction::Forget(mac) => {
                 self.context.phones.forget(mac);
-                self.to_delete.push(mac);
+                self.edits.push(PairingEdit::Delete(mac));
             }
+            AppAction::RenamePhone { mac, alias } => self.edits.push(PairingEdit::Rename(mac, alias)),
             AppAction::OpenCarMenu => self.wants_car_menu = true,
             AppAction::Reboot => self.start_reboot(RebootKind::Orderly),
         }
@@ -247,30 +276,20 @@ impl OverlayPolicyDefault {
         if let Some(result) = self.phones.take() {
             self.is_querying_phones = false;
             match result {
-                Ok(devices) => self.app.set_phones(
-                    devices
-                        .into_iter()
-                        .filter(|device| !self.to_delete.contains(&device.mac))
-                        .map(|device| Phone {
-                            name: display_name(&device.name).unwrap_or_else(|| device.mac.to_string()),
-                            mac: device.mac,
-                        })
-                        .collect(),
-                ),
+                Ok(devices) => {
+                    let mut phones = devices.iter().map(to_phone).collect();
+                    for edit in &self.edits {
+                        edit.preview(&mut phones);
+                    }
+                    self.app.set_phones(phones);
+                }
                 Err(err) => debug!("Can't get the paired iPhones: {err}"),
             }
         }
         let is_visible = self.app.is_visible();
-        let is_due = !self.to_delete.is_empty() || (is_visible && self.phones_due <= now);
+        let is_due = !self.edits.is_empty() || (is_visible && self.phones_due <= now);
         if is_due && !self.is_querying_phones {
             self.query_phones(now);
-        }
-        if !is_visible {
-            return;
-        }
-        if self.footer_due <= now {
-            self.footer_due = now + Self::FOOTER_REFRESH;
-            self.app.set_footer(read_footer(self.context.wifi.clone()));
         }
     }
 
@@ -398,27 +417,12 @@ impl EventSleeper for OverlayPolicyDefault {
     }
 }
 
-fn read_footer(wifi: Option<String>) -> Footer {
-    let read = |path: &str| fs::read_to_string(path).ok();
-    Footer {
-        wifi,
-        celsius: read("/sys/class/thermal/thermal_zone0/temp").and_then(|text| parse_celsius(&text)),
-        free_mb: read("/proc/meminfo").and_then(|text| parse_free_mb(&text)),
+fn to_phone(device: &PairedDevice) -> Phone {
+    Phone {
+        mac: device.mac,
+        alias: device.alias().and_then(display_name),
+        bluetooth_name: device.bluetooth_name.as_deref().and_then(display_name),
     }
-}
-
-/// The kernel reports thousandths of a degree.
-fn parse_celsius(temp: &str) -> Option<i32> {
-    let millis: i32 = temp.trim().parse().ok()?;
-    Some((millis as f32 / 1000.0).round() as i32)
-}
-
-fn parse_free_mb(meminfo: &str) -> Option<u32> {
-    let available = meminfo
-        .lines()
-        .find_map(|line| line.strip_prefix("MemAvailable:"))?;
-    let kb: u32 = available.trim().strip_suffix("kB")?.trim().parse().ok()?;
-    Some(kb / 1024)
 }
 
 #[cfg(test)]
@@ -449,11 +453,17 @@ mod tests {
             device(KNOB, &KnobReport::descriptor()),
         ];
         let mut policy = OverlayPolicyDefault::new(context, car, &devices, true);
-        policy.app.set_phones(vec![Phone {
-            mac: PHONE,
-            name: "Phone".into(),
-        }]);
+        policy.app.set_phones(vec![Phone::new(PHONE, "Phone")]);
         policy
+    }
+
+    fn device(alias: &str) -> PairedDevice {
+        PairedDevice {
+            mac: PHONE,
+            name: alias.into(),
+            bluetooth_name: Some("Phone".into()),
+            connected: false,
+        }
     }
 
     const PHONE: MacAddr6 = MacAddr6::new(2, 0, 0, 0, 0, 1);
@@ -498,7 +508,8 @@ mod tests {
         assert!(!policy.touch(false, x as u16, y as u16));
         assert!(matches!(policy.screen(), Screen::Main(_)), "it has pressed a button");
 
-        // The next one does
+        // The next one does, once the user can have seen the app
+        std::thread::sleep(Duration::from_millis(400));
         assert!(!policy.touch(true, x as u16, y as u16));
         assert!(!policy.touch(false, x as u16, y as u16));
         assert!(matches!(policy.screen(), Screen::Pair { .. }));
@@ -560,22 +571,18 @@ mod tests {
         // Neither is it started over when it is slow, nor when something is to be deleted
         policy.phones = LazyAsync::new(|| async {
             tokio::time::sleep(Duration::from_millis(50)).await;
-            Ok(vec![PairedDevice {
-                mac: PHONE,
-                name: "Phone".into(),
-                connected: false,
-            }])
+            Ok(vec![device("Phone")])
         });
         policy.perform(AppAction::Forget(PHONE));
         policy.reconcile(now + Duration::from_secs(9));
-        assert_eq!(policy.to_delete, [PHONE]);
+        assert_eq!(policy.edits, [PairingEdit::Delete(PHONE)]);
 
         policy.phones.sleep().await;
         policy.app.set_phones(vec![]);
         policy.close();
         policy.set_peer_state(OverlayPeerState::Connected);
         policy.reconcile(now + Duration::from_secs(9));
-        assert!(policy.is_querying_phones && policy.to_delete.is_empty(), "nothing was deleted");
+        assert!(policy.is_querying_phones && policy.edits.is_empty(), "nothing was deleted");
         policy.set_peer_state(OverlayPeerState::Unconnected);
         assert!(
             matches!(policy.screen(), Screen::WaitingForConnection { .. }),
@@ -619,14 +626,57 @@ mod tests {
         assert!(matches!(policy.screen(), Screen::Main(_)), "no way out");
     }
 
-    #[test]
-    fn footer_values_are_parsed_or_left_out() {
-        assert_eq!(parse_celsius("52876\n"), Some(53));
-        assert_eq!(parse_celsius("-1500"), Some(-2));
-        assert_eq!(parse_celsius(""), None);
+    #[tokio::test]
+    async fn new_name_is_kept_until_bluez_has_answered() {
+        let mut policy = policy(AppContext::default());
+        let now = Instant::now();
+        let name = |policy: &OverlayPolicyDefault| match policy.screen() {
+            Screen::Main(main) => main.phones[0].name.clone(),
+            other => panic!("{other:?}"),
+        };
+        policy.reconcile(now);
+        // Was asked for before the user had saved
+        policy.phones = LazyAsync::new(|| async { Ok(vec![device("Phone")]) });
+        policy.phones.sleep().await;
+        policy.perform(AppAction::RenamePhone {
+            mac: PHONE,
+            alias: Some("Work iPhone".into()),
+        });
+        policy.reconcile(now);
+        assert_eq!(name(&policy), "Work iPhone");
+        assert!(policy.is_querying_phones && policy.edits.is_empty(), "nothing was renamed");
 
-        let meminfo = "MemTotal:         124512 kB\nMemFree:           31000 kB\nMemAvailable:      90112 kB\n";
-        assert_eq!(parse_free_mb(meminfo), Some(88));
-        assert_eq!(parse_free_mb("MemTotal: 1 kB\n"), None);
+        // Without waiting for the next refresh. What BlueZ says then counts, also if it has refused.
+        for alias in ["Work iPhone", "Phone"] {
+            policy.is_querying_phones = true;
+            policy.phones = LazyAsync::new(move || async move { Ok(vec![device(alias)]) });
+            policy.phones.sleep().await;
+            policy.reconcile(now);
+            assert_eq!(name(&policy), alias);
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_edit_does_not_stop_the_others() {
+        // There is no such adapter, and usually not even a BlueZ
+        let mgr = BluezManager::new();
+        for edit in [PairingEdit::Rename(PHONE, None), PairingEdit::Delete(PHONE)] {
+            edit.perform(&mgr, "hci99").await;
+        }
+    }
+
+    #[test]
+    fn phones_know_both_of_their_names() {
+        assert_eq!(to_phone(&device("Phone")), Phone::new(PHONE, "Phone"));
+        let renamed = to_phone(&device("Work iPhone"));
+        assert_eq!(
+            (renamed.name().as_str(), renamed.bluetooth_name.as_deref()),
+            ("Work iPhone", Some("Phone"))
+        );
+        let unreadable = PairedDevice {
+            bluetooth_name: Some("你好".into()),
+            ..device("你好")
+        };
+        assert_eq!(to_phone(&unreadable).name(), PHONE.to_string());
     }
 }

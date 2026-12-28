@@ -57,7 +57,10 @@ use macaddr::MacAddr6;
 use tokio::sync::oneshot;
 
 use super::{AppContext, CarManager, CarPlayRxSession, CarTraits, OverlayManager, ScreenProxy, TxAdapter, TxAdapterOp};
-use crate::proxy::pcm_proxy::PcmProxyPlayer;
+use crate::{
+    proxy::pcm_proxy::PcmProxyPlayer,
+    ui::{KeyLayer, MainView, PhoneDetail, PhoneRow, PhoneRowStatus, RenameView, Screen, Shift, Target, UiState, targets},
+};
 
 struct CountingAllocator;
 
@@ -792,11 +795,14 @@ impl Sim {
         let dongle_shared = shared.clone();
         spawn_fork("sim_dongle", move || {
             spawn(async move {
-                let mut manager = CarManager::new(TeardownGuard::noop(connect(car_addr).await), op_rx, AppContext::default())
+                let context = AppContext::default();
+                let phones = context.phones.clone();
+                let mut manager = CarManager::new(TeardownGuard::noop(connect(car_addr).await), op_rx, context)
                     .await
                     .unwrap();
                 prepare(&mut manager);
-                let (mut iphone, addr) = listen_shared(CarPlayRxSession::new(TxAdapter::new(op_tx)), dongle_shared);
+                let session = CarPlayRxSession::new(TxAdapter::new(op_tx)).with_phone_control(phones);
+                let (mut iphone, addr) = listen_shared(session, dongle_shared);
                 let _ = ready_tx.send(addr);
                 // Forgets the session once the iPhone is gone, as the server of the real dongle does
                 let _iphone = spawn(async move {
@@ -854,6 +860,8 @@ impl Sim {
             .await
             .unwrap();
         assert_eq!(response.status, HttpStatus::Ok);
+        // Taps are ignored until the user can have seen the app
+        tokio::time::sleep(Duration::from_millis(450)).await;
     }
 
     /// Waits for the next command the dongle has passed on.
@@ -1163,6 +1171,83 @@ async fn catplay_opens_on_top_of_carplay_and_keeps_its_touches() {
             .all(|command| command.get_type() != CommandType::RequestUI),
         "the car was bothered"
     );
+}
+
+/// The middle of a button on the simulated car's screen
+fn button(screen: Screen, wanted: Target) -> (u16, u16) {
+    let state = UiState {
+        night: true,
+        right_hand_drive: false,
+        pressed: None,
+        tick: 0,
+        screen,
+    };
+    let (_, rect) = targets(&state, 1280, 720)
+        .into_iter()
+        .find(|(target, _)| *target == wanted)
+        .unwrap();
+    ((rect.x + rect.w / 2.0) as u16, (rect.y + rect.h / 2.0) as u16)
+}
+
+/// There is no BlueZ here, so this is also what happens when it fails.
+#[tokio::test]
+async fn connected_iphone_is_renamed_while_carplay_goes_on() {
+    let (screen, _drain, shown) = slow_car_screen(Duration::from_millis(5));
+    let sim = Sim::start(SimCar::default(), move |manager| {
+        manager.set_car_screen(TeardownGuard::noop(screen));
+    })
+    .await;
+    let (_answers, received) = sim.record_touches();
+    let (_video, _) = sim.stream_video().await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let main = Screen::Main(MainView {
+        car_menu: "Car Menu".into(),
+        connected: Some("iPhone".into()),
+        phones: vec![PhoneRow {
+            mac: SIM_PHONE,
+            name: "iPhone".into(),
+            status: PhoneRowStatus::Connected,
+        }],
+        page: 0,
+        pages: 1,
+    });
+    let detail = Screen::PhoneDetail(PhoneDetail {
+        name: "iPhone".into(),
+        bluetooth_name: None,
+    });
+    let keyboard = |layer| {
+        Screen::RenamePhone(RenameView {
+            text: "W".into(),
+            bluetooth_name: None,
+            layer,
+            shift: Shift::Off,
+        })
+    };
+    sim.tap_icon().await;
+    let steps = [
+        (main, Target::PhoneInfo(SIM_PHONE)),
+        (detail.clone(), Target::RenamePhone),
+        (keyboard(KeyLayer::Letters), Target::Key('w')),
+        (keyboard(KeyLayer::Letters), Target::Key('o')),
+        (keyboard(KeyLayer::Letters), Target::KeyLayer(KeyLayer::Numbers)),
+        (keyboard(KeyLayer::Numbers), Target::Key('2')),
+        (keyboard(KeyLayer::Numbers), Target::Backspace),
+        (keyboard(KeyLayer::Numbers), Target::SaveName),
+        (detail, Target::Back),
+    ];
+    let before = shown.load(Ordering::Relaxed);
+    for (screen, target) in steps {
+        sim.tap(button(screen, target)).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert!(shown.load(Ordering::Relaxed) > before, "the car saw nothing of it");
+    assert_eq!(received.lock().unwrap().len(), 0, "touches went through to the iPhone");
+
+    // Only the main screen has this button, so every step has led to where it should
+    sim.tap(CAR_PLAY_BUTTON).await;
+    sim.tap((600, 300)).await;
+    assert_eq!(received.lock().unwrap().len(), 2);
 }
 
 #[tokio::test]

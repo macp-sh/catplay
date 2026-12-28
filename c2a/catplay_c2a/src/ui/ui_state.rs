@@ -37,8 +37,10 @@ pub enum Screen {
         /// Whether the user has asked for it, and may change their mind
         user_initiated: bool,
     },
+    PhoneDetail(PhoneDetail),
+    RenamePhone(RenameView),
     ConfirmDelete {
-        behind: MainView,
+        behind: PhoneDetail,
         device: String,
         is_connected: bool,
     },
@@ -67,11 +69,10 @@ pub struct MainView {
     pub phones: Vec<PhoneRow>,
     pub page: usize,
     pub pages: usize,
-    pub footer: Footer,
 }
 
 impl MainView {
-    pub const ROWS: usize = 3;
+    pub const ROWS: usize = 4;
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -89,12 +90,51 @@ pub enum PhoneRowStatus {
     Paired,
 }
 
-/// Whatever isn't known is left out.
-#[derive(Clone, PartialEq, Eq, Debug, Default)]
-pub struct Footer {
-    pub wifi: Option<String>,
-    pub celsius: Option<i32>,
-    pub free_mb: Option<u32>,
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct PhoneDetail {
+    pub name: String,
+    /// What the iPhone calls itself, if that is something else
+    pub bluetooth_name: Option<String>,
+}
+
+/// The name that is being typed, and the keyboard
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct RenameView {
+    pub text: String,
+    pub bluetooth_name: Option<String>,
+    pub layer: KeyLayer,
+    pub shift: Shift,
+}
+
+impl RenameView {
+    /// Longest name in characters
+    pub const MAX_LENGTH: usize = 32;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum KeyLayer {
+    Letters,
+    Numbers,
+    Symbols,
+}
+
+impl KeyLayer {
+    /// The characters in the upper three rows. € is left out, as the fonts don't have it.
+    pub const fn rows(self) -> [&'static str; 3] {
+        match self {
+            Self::Letters => ["qwertyuiop", "asdfghjkl", "zxcvbnm"],
+            Self::Numbers => ["1234567890", "-/:;()$&@\"", ".,?!'"],
+            Self::Symbols => ["[]{}#%^*+=", "_\\|~<>£¥•", ".,?!'"],
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Shift {
+    Off,
+    /// For the next letter
+    On,
+    Locked,
 }
 
 /// What can be tapped
@@ -106,9 +146,12 @@ pub enum Target {
     Disconnect,
     Reboot,
     Phone(MacAddr6),
-    DeletePhone(MacAddr6),
+    PhoneInfo(MacAddr6),
+    RenamePhone,
+    DeletePhone,
     PreviousPage,
     NextPage,
+    /// Also cancels the renaming
     Back,
     AcceptPin,
     RejectPin,
@@ -117,6 +160,14 @@ pub enum Target {
     ConfirmSheet,
     /// The whole waiting screen
     Welcome,
+
+    /// A character of the keyboard. Letters are lowercase, whatever the keyboard shows.
+    Key(char),
+    Backspace,
+    Shift,
+    KeyLayer(KeyLayer),
+    ClearText,
+    SaveName,
 }
 
 impl UiState {

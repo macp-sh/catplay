@@ -4,7 +4,7 @@ use catplay_carplay_rx_gadget::{PhonePeer, PhoneStatus};
 use macaddr::MacAddr6;
 
 use super::{AppAction, CarTraits, OverlayPeerState, PairingPrompt, Phone, PhoneApp};
-use crate::ui::{ConnectPhase, MainView, PhoneRowStatus, Screen, Target, targets};
+use crate::ui::{ConnectPhase, KeyLayer, MainView, PhoneDetail, PhoneRowStatus, RenameView, Screen, Shift, Target, targets};
 
 fn mac(last: u8) -> MacAddr6 {
     MacAddr6::new(2, 0, 0, 0, 0, last)
@@ -40,10 +40,7 @@ impl User {
         let mut app = PhoneApp::new(car, "CatDongle".into(), true, now);
         app.set_phones(
             (1..=phones)
-                .map(|i| Phone {
-                    mac: mac(i),
-                    name: format!("Phone {i}"),
-                })
+                .map(|i| Phone::new(mac(i), format!("Phone {i}")))
                 .collect(),
         );
         Self { app, now }
@@ -112,7 +109,13 @@ impl User {
         self.app.on_touch(false, 0.0, 0.0, self.now);
     }
 
+    /// Takes the time to look at the screen first.
     fn tap(&mut self, target: Target) -> Vec<AppAction> {
+        self.wait(400);
+        self.hasty_tap(target)
+    }
+
+    fn hasty_tap(&mut self, target: Target) -> Vec<AppAction> {
         self.press(target);
         self.wait(50);
         self.release();
@@ -121,6 +124,34 @@ impl User {
 
     fn actions(&mut self) -> Vec<AppAction> {
         self.app.take_actions(self.now)
+    }
+
+    fn detail(&self) -> PhoneDetail {
+        match self.screen() {
+            Screen::PhoneDetail(phone) => phone,
+            other => panic!("not on the page of an iPhone: {other:?}"),
+        }
+    }
+
+    fn keyboard(&self) -> RenameView {
+        match self.screen() {
+            Screen::RenamePhone(view) => view,
+            other => panic!("not renaming: {other:?}"),
+        }
+    }
+
+    /// Opens the keyboard for an iPhone on the main screen.
+    fn start_renaming(&mut self, last: u8) {
+        self.tap(Target::PhoneInfo(mac(last)));
+        self.tap(Target::RenamePhone);
+        self.wait(400);
+    }
+
+    /// Uses the keys of the layer that is shown.
+    fn type_keys(&mut self, keys: &str) {
+        for key in keys.chars() {
+            assert_eq!(self.hasty_tap(Target::Key(key)), []);
+        }
     }
 
     fn ask_to_pair(&mut self, last: u8) {
@@ -318,13 +349,14 @@ fn disconnecting_stays_in_the_app() {
 fn deleting_asks_first_and_ignores_a_bump() {
     let mut user = User::driving(2);
     user.app.open(user.now);
-    assert_eq!(user.tap(Target::DeletePhone(mac(1))), []);
+    user.tap(Target::PhoneInfo(mac(1)));
+    assert_eq!(user.tap(Target::DeletePhone), []);
     let is_sheet = |user: &User| matches!(user.screen(), Screen::ConfirmDelete { is_connected: true, device, .. } if device == "Phone 1");
     assert!(is_sheet(&user));
 
     // Within 400 ms neither a tap nor one that ends later counts
     user.wait(300);
-    assert_eq!(user.tap(Target::ConfirmSheet), []);
+    assert_eq!(user.hasty_tap(Target::ConfirmSheet), []);
     user.press(Target::ConfirmSheet);
     user.wait(100);
     user.release();
@@ -332,10 +364,12 @@ fn deleting_asks_first_and_ignores_a_bump() {
     assert!(is_sheet(&user));
 
     assert_eq!(user.tap(Target::CancelSheet), []);
+    assert_eq!(user.detail().name, "Phone 1");
+    user.tap(Target::Back);
     assert_eq!(user.main().phones.len(), 2);
 
-    user.tap(Target::DeletePhone(mac(1)));
-    user.wait(400);
+    user.tap(Target::PhoneInfo(mac(1)));
+    user.tap(Target::DeletePhone);
     assert_eq!(user.tap(Target::ConfirmSheet), [AppAction::Forget(mac(1))]);
     let main = user.main();
     assert_eq!(main.connected, None);
@@ -351,8 +385,8 @@ fn deleting_asks_first_and_ignores_a_bump() {
 #[test]
 fn deleting_the_last_iphone_leaves_an_empty_list() {
     let mut user = User::new(1);
-    user.tap(Target::DeletePhone(mac(1)));
-    user.wait(400);
+    user.tap(Target::PhoneInfo(mac(1)));
+    user.tap(Target::DeletePhone);
     user.tap(Target::ConfirmSheet);
     assert!(user.main().phones.is_empty());
 }
@@ -363,8 +397,7 @@ fn reboot_waits_for_its_picture() {
     user.app.open(user.now);
     user.tap(Target::Reboot);
     assert!(matches!(user.screen(), Screen::ConfirmReboot { .. }));
-    assert_eq!(user.tap(Target::ConfirmSheet), [], "too early");
-    user.wait(400);
+    assert_eq!(user.hasty_tap(Target::ConfirmSheet), [], "too early");
     assert_eq!(user.tap(Target::ConfirmSheet), []);
     assert_eq!(user.screen(), Screen::Rebooting);
 
@@ -514,8 +547,9 @@ fn pairing_prompt_does_not_interrupt_carplay_but_stays_once_shown() {
 }
 
 #[test]
-fn more_than_three_iphones_are_paged() {
-    let mut user = User::new(7);
+fn more_than_four_iphones_are_paged() {
+    assert_eq!(User::new(4).main().pages, 1);
+    let mut user = User::new(9);
     let shown = |user: &User| -> Vec<_> {
         user.main()
             .phones
@@ -524,18 +558,18 @@ fn more_than_three_iphones_are_paged() {
             .collect()
     };
     assert_eq!((user.main().page, user.main().pages), (0, 3));
-    assert_eq!(shown(&user), ["Phone 1", "Phone 2", "Phone 3"]);
+    assert_eq!(shown(&user), ["Phone 1", "Phone 2", "Phone 3", "Phone 4"]);
     user.tap(Target::NextPage);
-    user.tap(Target::NextPage);
-    assert_eq!(shown(&user), ["Phone 7"]);
+    user.hasty_tap(Target::NextPage);
+    assert_eq!(shown(&user), ["Phone 9"]);
 
     // The page goes away with its last iPhone
-    user.tap(Target::DeletePhone(mac(7)));
-    user.wait(400);
+    user.tap(Target::PhoneInfo(mac(9)));
+    user.tap(Target::DeletePhone);
     user.tap(Target::ConfirmSheet);
-    assert_eq!(shown(&user), ["Phone 4", "Phone 5", "Phone 6"]);
+    assert_eq!(shown(&user), ["Phone 5", "Phone 6", "Phone 7", "Phone 8"]);
     user.tap(Target::PreviousPage);
-    assert_eq!(shown(&user), ["Phone 1", "Phone 2", "Phone 3"]);
+    assert_eq!(shown(&user), ["Phone 1", "Phone 2", "Phone 3", "Phone 4"]);
 }
 
 #[test]
@@ -581,4 +615,272 @@ fn first_tap_works_after_closing_under_a_finger() {
     user.app.open(user.now);
     user.tap(Target::CarPlay);
     assert_eq!(user.app.view(user.now), None);
+}
+
+#[test]
+fn second_of_two_quick_taps_presses_nothing_on_the_next_screen() {
+    // Such as an iPhone where CatPlay's icon was, or "Cancel" where the last iPhone was
+    let mut user = User::driving(4);
+    user.app.open(user.now);
+    assert_eq!(user.hasty_tap(Target::Phone(mac(2))), []);
+    user.main();
+    user.tap(Target::Phone(mac(4)));
+    assert_eq!(user.hasty_tap(Target::CancelConnecting), []);
+    assert_eq!(phase(&user), ConnectPhase::Bluetooth);
+
+    let mut user = User::new(1);
+    user.tap(Target::PhoneInfo(mac(1)));
+    user.hasty_tap(Target::DeletePhone);
+    user.detail();
+    user.tap(Target::RenamePhone);
+    user.hasty_tap(Target::Key('t'));
+    assert_eq!(user.keyboard().text, "");
+    user.wait(400);
+    user.type_keys("t");
+    user.hasty_tap(Target::SaveName);
+    user.hasty_tap(Target::Back);
+    user.detail();
+}
+
+#[test]
+fn iphones_can_be_renamed_whether_connected_or_not() {
+    for last in [1, 2] {
+        let mut user = User::driving(3);
+        user.app.open(user.now);
+        user.tap(Target::PhoneInfo(mac(last)));
+        let own_name = format!("Phone {last}");
+        assert_eq!(
+            user.detail(),
+            PhoneDetail {
+                name: own_name.clone(),
+                bluetooth_name: None
+            }
+        );
+
+        user.tap(Target::RenamePhone);
+        user.wait(400);
+        let empty = RenameView {
+            text: String::new(),
+            bluetooth_name: Some(own_name.clone()),
+            layer: KeyLayer::Letters,
+            shift: Shift::On,
+        };
+        assert_eq!(user.keyboard(), empty);
+        user.type_keys("a work ");
+        assert_eq!(user.keyboard().text, "A Work ");
+        let saved = AppAction::RenamePhone {
+            mac: mac(last),
+            alias: Some("A Work".into()),
+        };
+        assert_eq!(user.hasty_tap(Target::SaveName), [saved]);
+
+        // At once, everywhere, and in the order that BlueZ will use
+        let renamed = PhoneDetail {
+            name: "A Work".into(),
+            bluetooth_name: Some(own_name),
+        };
+        assert_eq!(user.detail(), renamed);
+        user.tap(Target::Back);
+        let main = user.main();
+        assert_eq!((main.phones[0].mac, main.phones[0].name.as_str()), (mac(last), "A Work"));
+        assert_eq!(main.connected.as_deref(), Some(if last == 1 { "A Work" } else { "Phone 1" }));
+
+        // The next time, it can be changed
+        user.start_renaming(last);
+        assert_eq!((user.keyboard().text.as_str(), user.keyboard().shift), ("A Work", Shift::Off));
+    }
+}
+
+#[test]
+fn saving_nothing_or_its_own_name_resets_an_iphone() {
+    for keys in ["", " ", "iphone"] {
+        let mut user = User::new(0);
+        let phone = Phone {
+            alias: Some("Work".into()),
+            ..Phone::new(mac(1), "Iphone")
+        };
+        user.app.set_phones(vec![phone]);
+        assert_eq!(user.main().phones[0].name, "Work");
+        user.start_renaming(1);
+        user.hasty_tap(Target::ClearText);
+        assert_eq!(user.keyboard().shift, Shift::On);
+        user.type_keys(keys);
+        let reset = AppAction::RenamePhone { mac: mac(1), alias: None };
+        assert_eq!(user.hasty_tap(Target::SaveName), [reset], "{keys:?}");
+        assert_eq!(
+            user.detail(),
+            PhoneDetail {
+                name: "Iphone".into(),
+                bluetooth_name: None
+            }
+        );
+    }
+}
+
+#[test]
+fn renaming_can_be_cancelled_and_undone_by_bluez() {
+    let mut user = User::new(2);
+    user.start_renaming(2);
+    user.type_keys("work");
+    assert_eq!(user.hasty_tap(Target::Back), []);
+    assert_eq!(user.detail().name, "Phone 2");
+
+    user.tap(Target::RenamePhone);
+    assert_eq!(user.keyboard().text, "", "what was cancelled is gone");
+    user.wait(400);
+    user.type_keys("work");
+    user.hasty_tap(Target::SaveName);
+    // It has refused
+    user.app
+        .set_phones(vec![Phone::new(mac(1), "Phone 1"), Phone::new(mac(2), "Phone 2")]);
+    assert_eq!(user.detail().name, "Phone 2");
+    user.tap(Target::Back);
+    assert_eq!(user.main().phones[1].name, "Phone 2");
+}
+
+#[test]
+fn keyboard_types_like_that_of_ios() {
+    let mut user = User::new(1);
+    user.start_renaming(1);
+    let text = |user: &User| user.keyboard().text;
+
+    // Letters are capital at the start of words
+    user.type_keys(" my  car ");
+    assert_eq!((text(&user).as_str(), user.keyboard().shift), ("My Car ", Shift::On));
+    user.hasty_tap(Target::Shift);
+    user.type_keys("x");
+    assert_eq!(text(&user), "My Car x");
+    user.hasty_tap(Target::Backspace);
+    assert_eq!(user.keyboard().shift, Shift::On);
+    user.hasty_tap(Target::ClearText);
+
+    // Two quick taps lock it, and another one unlocks it
+    user.wait(1000);
+    user.hasty_tap(Target::Shift);
+    user.hasty_tap(Target::Shift);
+    assert_eq!(user.keyboard().shift, Shift::Locked);
+    user.type_keys("ab c");
+    assert_eq!((text(&user).as_str(), user.keyboard().shift), ("AB C", Shift::Locked));
+    user.hasty_tap(Target::Shift);
+    user.type_keys("d");
+    assert_eq!(text(&user), "AB Cd");
+
+    // An apostrophe or a space leads back to the letters
+    user.hasty_tap(Target::KeyLayer(KeyLayer::Numbers));
+    user.type_keys("12&'");
+    assert_eq!((text(&user).as_str(), user.keyboard().layer), ("AB Cd12&'", KeyLayer::Letters));
+    user.hasty_tap(Target::KeyLayer(KeyLayer::Numbers));
+    user.hasty_tap(Target::KeyLayer(KeyLayer::Symbols));
+    user.type_keys("#£");
+    assert_eq!(user.keyboard().layer, KeyLayer::Symbols);
+    user.type_keys(" ");
+    assert_eq!((text(&user).as_str(), user.keyboard().layer), ("AB Cd12&'#£ ", KeyLayer::Letters));
+}
+
+#[test]
+fn every_key_types_what_it_shows() {
+    for layer in [KeyLayer::Letters, KeyLayer::Numbers, KeyLayer::Symbols] {
+        for key in layer.rows().concat().chars() {
+            let mut user = User::new(1);
+            user.start_renaming(1);
+            if layer != KeyLayer::Letters {
+                user.hasty_tap(Target::KeyLayer(KeyLayer::Numbers));
+            }
+            if layer == KeyLayer::Symbols {
+                user.hasty_tap(Target::KeyLayer(layer));
+            }
+            user.type_keys(&key.to_string());
+            assert_eq!(user.keyboard().text, key.to_ascii_uppercase().to_string());
+        }
+    }
+}
+
+#[test]
+fn names_have_a_limit() {
+    let mut user = User::new(1);
+    user.start_renaming(1);
+    user.type_keys(&"x".repeat(40));
+    assert_eq!(user.keyboard().text.len(), RenameView::MAX_LENGTH);
+    user.hasty_tap(Target::Backspace);
+    user.type_keys("yz");
+    assert!(user.keyboard().text.ends_with("xxy"));
+
+    // One that was given to it elsewhere
+    let phone = Phone {
+        alias: Some("ä".repeat(50)),
+        ..Phone::new(mac(1), "iPhone")
+    };
+    user.hasty_tap(Target::Back);
+    user.tap(Target::Back);
+    user.app.set_phones(vec![phone]);
+    user.start_renaming(1);
+    assert_eq!(user.keyboard().text, "ä".repeat(RenameView::MAX_LENGTH));
+}
+
+#[test]
+fn keys_type_when_pressed_and_only_once() {
+    let mut user = User::new(1);
+    user.start_renaming(1);
+    user.press(Target::Key('g'));
+    let state = user.app.view(user.now).unwrap();
+    assert_eq!((user.keyboard().text.as_str(), state.pressed), ("G", Some(Target::Key('g'))));
+    // The finger slips
+    user.press(Target::Key('h'));
+    user.release();
+    assert_eq!(user.keyboard().text, "G");
+    assert_eq!(user.app.view(user.now).unwrap().pressed, None);
+
+    // The others wait for the finger to leave
+    user.press(Target::SaveName);
+    assert_eq!(user.actions(), []);
+    user.press(Target::Key('h'));
+    user.release();
+    assert_eq!(user.actions(), []);
+    user.keyboard();
+}
+
+#[test]
+fn holding_backspace_goes_on_erasing() {
+    let mut user = User::new(1);
+    user.start_renaming(1);
+    user.type_keys("abcdefgh");
+    user.press(Target::Backspace);
+    assert_eq!(user.keyboard().text, "Abcdefg");
+    assert_eq!(user.app.next_change(user.now), Some(user.now + Duration::from_millis(500)));
+    user.wait(499);
+    user.actions();
+    assert_eq!(user.keyboard().text, "Abcdefg");
+    for left in ["Abcdef", "Abcde"] {
+        user.now = user.app.next_change(user.now).unwrap();
+        user.actions();
+        assert_eq!(user.keyboard().text, left);
+    }
+
+    // Until the finger leaves the key
+    user.press(Target::Key('g'));
+    user.wait(200);
+    user.actions();
+    assert_eq!(user.app.next_change(user.now), None);
+    user.release();
+    assert_eq!(user.keyboard().text, "Abcde");
+
+    user.press(Target::Backspace);
+    for _ in 0..20 {
+        user.wait(500);
+        user.actions();
+    }
+    assert_eq!((user.keyboard().text.as_str(), user.app.next_change(user.now)), ("", None));
+}
+
+#[test]
+fn renaming_works_on_either_side() {
+    for right_hand_drive in [true, false] {
+        let mut user = User::in_car(4, right_hand_drive);
+        user.start_renaming(4);
+        user.type_keys("q");
+        user.hasty_tap(Target::SaveName);
+        assert_eq!(user.detail().name, "Q");
+        user.tap(Target::Back);
+        assert_eq!(user.main().phones.len(), 4);
+    }
 }

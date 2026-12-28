@@ -5,8 +5,8 @@
 use catplay_fb::{Backdrop, Color, Fill, Glow, Rect, RenderError, Renderer, SavedRegion, TextAlign, TextStyle};
 
 use super::{
-    ConnectPhase, MainView, PhoneRow, PhoneRowStatus, Screen, Target, UiState,
-    assets::{self, BOLD, Icon, REGULAR, SEMIBOLD},
+    ConnectPhase, KeyLayer, MainView, PhoneDetail, PhoneRow, PhoneRowStatus, RenameView, Screen, Shift, Target, UiState,
+    assets::{self, BOLD, Icon, MEDIUM, REGULAR, SEMIBOLD},
     theme::{DAY, DISABLED, NIGHT, Theme},
 };
 
@@ -16,8 +16,14 @@ const DESIGN_HEIGHT: f32 = 640.0;
 const MARGIN: f32 = 32.0;
 const HEADER: f32 = 124.0;
 const GAP: f32 = 14.0;
-const ROW: f32 = 124.0;
+/// Height of a row on the main screen
+const ROW: f32 = 121.0;
 const CORNER: f32 = 30.0;
+/// Size of the round back button
+const BACK: f32 = 76.0;
+const KEY_GAP: f32 = 12.0;
+/// From the edge of the keyboard to its keys
+const KEY_INSET: f32 = 17.0;
 
 /// Returns the button at a position on the display.
 pub fn target_at(state: &UiState, width: u32, height: u32, x: f32, y: f32) -> Option<Target> {
@@ -35,11 +41,85 @@ pub fn targets(state: &UiState, width: u32, height: u32) -> Vec<(Target, Rect)> 
     ui.targets
 }
 
-/// Draws everything. Returns the spinner, if there is one, to go on with [Spinner::turn].
-pub fn draw(renderer: &mut Renderer, state: &UiState, width: u32, height: u32) -> Result<Option<Spinner>, RenderError> {
+/// Draws everything. Returns what can go on from there with [Live::update], if there is something.
+pub fn draw(renderer: &mut Renderer, state: &UiState, width: u32, height: u32) -> Result<Option<Live>, RenderError> {
     let mut ui = Ui::new(Some(renderer), state, width, height);
     ui.screen(state);
-    ui.error.map_or(Ok(ui.spinner), Err)
+    ui.error.map_or(Ok(ui.live), Err)
+}
+
+/// Parts of a screen that change often, so that the rest can be left alone
+pub enum Live {
+    Spinner(Spinner),
+    Keyboard(Keyboard),
+}
+
+impl Live {
+    /// Goes from the state that is shown to the next. Returns false if that takes drawing everything.
+    pub fn update(&self, renderer: &mut Renderer, shown: &UiState, next: &UiState, width: u32, height: u32) -> Result<bool, RenderError> {
+        match self {
+            Self::Spinner(spinner) if shown.differs_only_in_tick(next) => {
+                spinner.turn(renderer, next.tick);
+                Ok(true)
+            }
+            Self::Spinner(_) => Ok(false),
+            Self::Keyboard(keyboard) => keyboard.update(renderer, shown, next, width, height),
+        }
+    }
+}
+
+/// What is below the name field and below the keys of [Screen::RenamePhone].
+pub struct Keyboard {
+    bar: SavedRegion,
+    panel: SavedRegion,
+}
+
+impl Keyboard {
+    fn update(&self, renderer: &mut Renderer, shown: &UiState, next: &UiState, width: u32, height: u32) -> Result<bool, RenderError> {
+        let (Screen::RenamePhone(old), Screen::RenamePhone(new)) = (&shown.screen, &next.screen) else {
+            return Ok(false);
+        };
+        if (shown.night, shown.right_hand_drive) != (next.night, next.right_hand_drive) {
+            return Ok(false);
+        }
+
+        let mut ui = Ui::new(Some(renderer), next, width, height);
+        let pressed_in_bar = |state: &UiState| {
+            state
+                .pressed
+                .filter(|target| matches!(target, Target::Back | Target::ClearText))
+        };
+        if (&old.text, &old.bluetooth_name, pressed_in_bar(shown)) != (&new.text, &new.bluetooth_name, pressed_in_bar(next)) {
+            ui.draw(|renderer| {
+                renderer.restore_region(&self.bar);
+                Ok(())
+            });
+            ui.name_field(new);
+        }
+
+        let (old, new) = (ui.keys(old, shown.pressed), ui.keys(new, next.pressed));
+        let is_same_layout = old.len() == new.len() && old.iter().zip(&new).all(|(old, new)| old.rect == new.rect);
+        if !is_same_layout {
+            ui.draw(|renderer| {
+                renderer.restore_region(&self.panel);
+                Ok(())
+            });
+        }
+        for (i, key) in new.iter().enumerate() {
+            if is_same_layout {
+                if old[i] == *key {
+                    continue;
+                }
+                let rect = ui.snap(key.rect);
+                ui.draw(|renderer| {
+                    renderer.restore_part(&self.panel, rect);
+                    Ok(())
+                });
+            }
+            ui.key(key);
+        }
+        ui.error.map_or(Ok(true), Err)
+    }
 }
 
 pub struct Spinner {
@@ -64,7 +144,7 @@ impl Spinner {
         }
     }
 
-    pub fn turn(&self, renderer: &mut Renderer, tick: u8) {
+    fn turn(&self, renderer: &mut Renderer, tick: u8) {
         renderer.restore_region(&self.below);
         for spoke in 0..Self::SPOKES {
             let angle = (f32::from(spoke) / f32::from(Self::SPOKES) - 0.25) * std::f32::consts::TAU;
@@ -94,8 +174,24 @@ struct Ui<'a> {
     height: f32,
 
     targets: Vec<(Target, Rect)>,
-    spinner: Option<Spinner>,
+    live: Option<Live>,
     error: Option<RenderError>,
+}
+
+#[derive(PartialEq)]
+struct Key {
+    target: Target,
+    rect: Rect,
+    face: KeyFace,
+    is_pressed: bool,
+}
+
+#[derive(PartialEq)]
+enum KeyFace {
+    Character(char),
+    Word(&'static str),
+    Shift(Shift),
+    Backspace,
 }
 
 #[derive(Clone, Copy)]
@@ -121,6 +217,13 @@ impl Text {
     const fn centered(self) -> Self {
         Self {
             align: TextAlign::Center,
+            ..self
+        }
+    }
+
+    const fn right(self) -> Self {
+        Self {
+            align: TextAlign::Right,
             ..self
         }
     }
@@ -161,7 +264,7 @@ impl<'a> Ui<'a> {
             width: width / scale,
             height: height / scale,
             targets: Vec::new(),
-            spinner: None,
+            live: None,
             error: None,
         }
     }
@@ -178,12 +281,14 @@ impl<'a> Ui<'a> {
                 phase,
                 user_initiated,
             } => self.connecting(device, *phase, *user_initiated),
+            Screen::PhoneDetail(phone) => self.phone_detail(phone),
+            Screen::RenamePhone(view) => self.rename(view),
             Screen::ConfirmDelete {
                 behind,
                 device,
                 is_connected,
             } => {
-                self.main(behind);
+                self.phone_detail(behind);
                 let message = match is_connected {
                     true => ["CarPlay will stop now. To use this phone", "here again, you will need to pair it."],
                     false => ["To use this phone here again, you will", "need to pair it with a new code."],
@@ -233,29 +338,30 @@ impl<'a> Ui<'a> {
         ));
 
         // Taller displays get taller rows, and are filled from the middle once those are tall enough
-        let row = ROW + (self.extra_height() / 3.0).min(ROW / 2.0);
-        let top = HEADER + (self.extra_height() - (row - ROW) * 3.0) / 2.0;
+        const ROWS: f32 = MainView::ROWS as f32;
+        let row = ROW + (self.extra_height() / ROWS).min(ROW / 2.0);
+        let top = HEADER + (self.extra_height() - (row - ROW) * ROWS) / 2.0;
         let actions = Rect::new(MARGIN, top, 376.0 + self.extra_width() / 3.0, row);
         let list_x = actions.x + actions.w + 48.0;
-        let list = Rect::new(list_x, top, self.width - list_x - MARGIN, 3.0 * row + 2.0 * GAP);
+        let list = Rect::new(list_x, top, self.width - list_x - MARGIN, ROWS * row);
 
+        // Rebooting is a group of its own at the bottom, away from what is needed more often
         let subtitle = main.connected.as_deref().unwrap_or("No phone connected");
-        for (i, (target, icon, label, subtitle, enabled)) in [
-            (Target::PairNewPhone, Icon::PLUS, "Pair New Phone", None, true),
+        for (slot, group, target, icon, label, subtitle, enabled) in [
+            (0, (true, false), Target::PairNewPhone, Icon::PLUS, "Pair New Phone", None, true),
             (
+                1,
+                (false, true),
                 Target::Disconnect,
                 Icon::DISCONNECT,
                 "Disconnect",
                 Some(subtitle),
                 main.connected.is_some(),
             ),
-            (Target::Reboot, Icon::REBOOT, "Reboot CatPlay", None, true),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let rect = Rect::new(actions.x, top + i as f32 * (row + GAP), actions.w, row);
-            self.action(target, self.mirror(rect), icon, label, subtitle, enabled);
+            (3, (true, true), Target::Reboot, Icon::REBOOT, "Reboot CatPlay", None, true),
+        ] {
+            let rect = self.mirror(Rect::new(actions.x, top + slot as f32 * row, actions.w, row));
+            self.action(target, rect, group, icon, label, subtitle, enabled);
         }
 
         if main.phones.is_empty() {
@@ -264,18 +370,36 @@ impl<'a> Ui<'a> {
         let is_paged = main.pages > 1;
         let row_width = if is_paged { list.w - 78.0 - GAP } else { list.w };
         for (i, phone) in main.phones.iter().enumerate() {
-            self.phone(phone, Rect::new(list.x, top + i as f32 * (row + GAP), row_width, row));
+            let rect = self.mirror(Rect::new(list.x, top + i as f32 * row, row_width, row));
+            self.phone(phone, rect, (i == 0, i + 1 == main.phones.len()));
         }
         if is_paged {
             self.pager(main, Rect::new(list.x + list.w - 78.0, top, 78.0, list.h));
         }
-        self.footer(main);
     }
 
-    fn action(&mut self, target: Target, rect: Rect, icon: Icon, label: &str, subtitle: Option<&str>, enabled: bool) {
+    /// Fills a row of a group. `(is_first, is_last)` tells which of its corners are round.
+    fn group_row(&mut self, rect: Rect, (is_first, is_last): (bool, bool), color: Color) {
+        let radius = |is_round| if is_round { CORNER } else { 0.0 };
+        let (top, bottom) = (radius(is_first), radius(is_last));
+        self.tile(rect, [top, top, bottom, bottom], color);
+    }
+
+    /// Separates a row from the next one, from `x` on.
+    fn divider(&mut self, rect: Rect, x: f32) {
+        let line = self.scale.round().max(1.0) / self.scale;
+        let rect = Rect::new(x, rect.y + rect.h - line, rect.x + rect.w - x, line);
+        self.tile(rect, [0.0; 4], self.theme.chip);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn action(&mut self, target: Target, rect: Rect, group: (bool, bool), icon: Icon, label: &str, subtitle: Option<&str>, enabled: bool) {
         let pressed = self.target(target, rect, enabled);
+        self.group_row(rect, group, if pressed { self.theme.tile_pressed } else { self.theme.tile });
+        if !group.1 {
+            self.divider(rect, rect.x + 96.0);
+        }
         self.fade(enabled);
-        self.tile(rect, [CORNER; 4], if pressed { self.theme.tile_pressed } else { self.theme.tile });
         let middle = rect.y + rect.h / 2.0;
         self.icon(icon, rect.x + 28.0, middle - 22.0, 44.0, self.theme.text);
 
@@ -298,10 +422,9 @@ impl<'a> Ui<'a> {
         self.text("Pair a phone to use CarPlay in this car.", center, middle + 38.0, hint);
     }
 
-    fn phone(&mut self, phone: &PhoneRow, rect: Rect) {
-        const BIN: f32 = 108.0;
-        const SPLIT: f32 = 6.0;
-        const INNER: f32 = 8.0;
+    /// The iPhone itself, and on the driver's side the button that leads to [Self::phone_detail].
+    fn phone(&mut self, phone: &PhoneRow, rect: Rect, (is_first, is_last): (bool, bool)) {
+        const INFO: f32 = 112.0;
 
         let theme = self.theme;
         let is_connected = phone.status == PhoneRowStatus::Connected;
@@ -310,21 +433,31 @@ impl<'a> Ui<'a> {
             (false, true) => theme.tile_active,
             (false, false) => theme.tile,
         };
-        let (left, right) = ([CORNER, INNER, INNER, CORNER], [INNER, CORNER, CORNER, INNER]);
-        let (outer, inner) = if self.right_hand_drive { (left, right) } else { (right, left) };
+        let radius = |is_round| if is_round { CORNER } else { 0.0 };
+        let (top, bottom) = (radius(is_first), radius(is_last));
+        let (left, right) = ([top, 0.0, 0.0, bottom], [0.0, top, bottom, 0.0]);
+        let ((row_x, row_corners), (info_x, info_corners)) = match self.right_hand_drive {
+            true => ((rect.x, left), (rect.x + rect.w - INFO, right)),
+            false => ((rect.x + INFO, right), (rect.x, left)),
+        };
         let middle = rect.y + rect.h / 2.0;
 
-        let bin = self.mirror(Rect::new(rect.x, rect.y, BIN, rect.h));
-        let pressed = self.target(Target::DeletePhone(phone.mac), bin, true);
-        self.tile(bin, outer, color(pressed));
-        self.icon(Icon::TRASH, bin.x + 32.0, middle - 22.0, 44.0, theme.red);
-
-        let row = self.mirror(Rect::new(rect.x + BIN + SPLIT, rect.y, rect.w - BIN - SPLIT, rect.h));
+        let row = Rect::new(row_x, rect.y, rect.w - INFO, rect.h);
         let pressed = self.target(Target::Phone(phone.mac), row, true);
-        self.tile(row, inner, color(pressed));
-        self.icon(Icon::PHONE, row.x + 24.0, middle - 26.0, 52.0, theme.text);
+        self.tile(row, row_corners, color(pressed));
+        let info = Rect::new(info_x, rect.y, INFO, rect.h);
+        let pressed = self.target(Target::PhoneInfo(phone.mac), info, true);
+        self.tile(info, info_corners, color(pressed));
+        if !is_last {
+            self.divider(rect, row.x + 96.0);
+        }
 
-        let end = if is_connected { 100.0 } else { 170.0 };
+        let center = info.x + INFO / 2.0;
+        self.icon(Icon::INFO, center - 24.0, middle - 24.0, 48.0, theme.text);
+        self.circle(center, middle - 8.6, 2.5, theme.text);
+
+        self.icon(Icon::PHONE, row.x + 24.0, middle - 26.0, 52.0, theme.text);
+        let end = if is_connected { 80.0 } else { 20.0 };
         let name = Text::new(SEMIBOLD, 32.0, theme.text).max_width(row.w - 96.0 - end);
         self.text(&phone.name, row.x + 96.0, middle - 5.0, name);
         let (status, color) = match phone.status {
@@ -333,15 +466,10 @@ impl<'a> Ui<'a> {
             PhoneRowStatus::Paired => ("Paired", theme.secondary),
         };
         self.text(status, row.x + 96.0, middle + 30.0, Text::new(REGULAR, 25.0, color));
-
-        let right = row.x + row.w;
         if is_connected {
-            self.circle(right - 54.0, middle, 24.0, theme.green);
-            self.icon(Icon::CHECK, right - 72.0, middle - 18.0, 36.0, theme.check);
-        } else {
-            self.tile(Rect::new(right - 150.0, middle - 29.0, 122.0, 58.0), [29.0; 4], theme.chip);
-            let label = Text::new(SEMIBOLD, 25.0, theme.text).centered();
-            self.text("Switch", right - 89.0, middle + 9.0, label);
+            let right = row.x + row.w - if self.right_hand_drive { 0.0 } else { 24.0 };
+            self.circle(right - 32.0, middle, 24.0, theme.green);
+            self.icon(Icon::CHECK, right - 50.0, middle - 18.0, 36.0, theme.check);
         }
     }
 
@@ -360,31 +488,197 @@ impl<'a> Ui<'a> {
         }
     }
 
-    fn footer(&mut self, main: &MainView) {
-        const ICON: f32 = 34.0;
-        const BETWEEN: f32 = 36.0;
+    fn phone_detail(&mut self, phone: &PhoneDetail) {
+        const ROW: f32 = 100.0;
+        const BASELINE: f32 = 61.0;
 
-        let footer = &main.footer;
-        let items: Vec<_> = [
-            (Icon::WIFI, footer.wifi.clone()),
-            (Icon::TEMPERATURE, footer.celsius.map(|celsius| format!("{celsius} °C"))),
-            (Icon::MEMORY, footer.free_mb.map(|mb| format!("{mb} MB free"))),
-        ]
-        .into_iter()
-        .filter_map(|(icon, text)| Some((icon, text?)))
-        .collect();
+        let theme = self.theme;
+        self.back_button();
+        let title = Text::new(BOLD, 36.0, theme.text)
+            .centered()
+            .max_width(self.width - 2.0 * (MARGIN + BACK + GAP));
+        self.text(&phone.name, self.width / 2.0, 75.0, title);
 
-        let style = Text::new(REGULAR, 23.0, self.theme.secondary);
-        let widths: Vec<_> = items
-            .iter()
-            .map(|(_, text)| ICON + self.measure(text, style))
-            .collect();
-        let total = widths.iter().map(|width| width + BETWEEN).sum::<f32>() - BETWEEN;
-        let mut x = self.mirror(Rect::new(36.0, 0.0, total, 0.0)).x;
-        for ((icon, text), width) in items.iter().zip(widths) {
-            self.icon(*icon, x, self.height - 71.0, 26.0, self.theme.secondary);
-            self.text(text, x + ICON, self.height - 50.0, style);
-            x += width + BETWEEN;
+        let row = |y| Rect::new(MARGIN, y, self.width - 2.0 * MARGIN, ROW);
+        let (name, delete) = (row(HEADER), row(HEADER + 160.0));
+        let (left, right) = (name.x + 32.0, name.x + name.w - 70.0);
+
+        let pressed = self.target(Target::RenamePhone, name, true);
+        self.group_row(name, (true, true), if pressed { theme.tile_pressed } else { theme.tile });
+        self.text("Name", left, name.y + BASELINE, Text::new(SEMIBOLD, 32.0, theme.text));
+        let value = Text::new(REGULAR, 32.0, theme.secondary)
+            .right()
+            .max_width(name.w - 260.0);
+        self.text(&phone.name, right, name.y + BASELINE, value);
+        self.icon(Icon::FORWARD, right + 10.0, name.y + ROW / 2.0 - 17.0, 34.0, theme.secondary);
+        if let Some(bluetooth_name) = &phone.bluetooth_name {
+            let caption = Text::new(REGULAR, 25.0, theme.secondary).max_width(name.w - 64.0);
+            self.text(&format!("Bluetooth name: {bluetooth_name}"), left, name.y + ROW + 36.0, caption);
+        }
+
+        let pressed = self.target(Target::DeletePhone, delete, true);
+        self.group_row(delete, (true, true), if pressed { theme.tile_pressed } else { theme.tile });
+        self.text("Delete Phone", left, delete.y + BASELINE, Text::new(SEMIBOLD, 32.0, theme.red));
+    }
+
+    /// Laid out like CarPlay's own search screen. Only the buttons at the top change sides with the driver.
+    fn rename(&mut self, view: &RenameView) {
+        let panel = self.key_panel();
+        // Ends above the edge of the panel
+        let bar = self.save(Rect::new(0.0, 0.0, self.width, panel.y - 4.0));
+        self.name_field(view);
+        self.glass(panel, 45.0, self.theme.glass);
+        let below_keys = self.save(panel);
+        for key in self.keys(view, self.pressed) {
+            // A tap between two keys goes to the nearer one
+            self.target(key.target, key.rect.outset(KEY_GAP / 2.0), true);
+            self.key(&key);
+        }
+        if let (Some(bar), Some(panel)) = (bar, below_keys) {
+            self.live = Some(Live::Keyboard(Keyboard { bar, panel }));
+        }
+    }
+
+    fn name_field(&mut self, view: &RenameView) {
+        const EDGE: f32 = 16.0;
+        const HEIGHT: f32 = 84.0;
+        const CANCEL: f32 = 180.0;
+
+        let theme = self.theme;
+        let cancel = self.mirror(Rect::new(self.width - EDGE - CANCEL, EDGE, CANCEL, HEIGHT));
+        self.capsule(Capsule::glass(Target::Back, cancel, "Cancel", 28.0, theme));
+
+        let field = self.mirror(Rect::new(EDGE, EDGE, self.width - 3.0 * EDGE - CANCEL, HEIGHT));
+        self.glass(field, HEIGHT / 2.0, theme.glass);
+        let clear = Rect::new(field.x + field.w - HEIGHT, field.y, HEIGHT, HEIGHT);
+        let (x, middle) = (field.x + 34.0, field.y + HEIGHT / 2.0);
+        let room = clear.x - x - 12.0;
+        let style = Text::new(MEDIUM, 34.0, theme.text);
+        let mut caret = x;
+        if view.text.is_empty() {
+            if let Some(name) = &view.bluetooth_name {
+                let placeholder = Text::new(REGULAR, 34.0, theme.text.alpha(0.42)).max_width(room);
+                self.text(name, x + 8.0, middle + 12.0, placeholder);
+            }
+        } else {
+            let text = self.end_of(&view.text, style, room);
+            self.text(&text, x, middle + 12.0, style);
+            caret += self.measure(&text, style) + 3.0;
+            let pressed = self.target(Target::ClearText, clear.outset(8.0), true);
+            let center = clear.x + HEIGHT / 2.0;
+            self.circle(center, middle, 21.0, if pressed { theme.tile_pressed } else { theme.tile_active });
+            self.icon(Icon::CLEAR, center - 15.0, middle - 15.0, 30.0, theme.text);
+        }
+        self.tile(Rect::new(caret, field.y + 21.0, 3.0, HEIGHT - 42.0), [1.5; 4], theme.blue);
+
+        self.text("Rename Phone", 42.0, 139.0, Text::new(SEMIBOLD, 26.0, theme.text));
+        let hint = match &view.bluetooth_name {
+            _ if view.text.chars().count() >= RenameView::MAX_LENGTH => {
+                format!("Names can have up to {} characters.", RenameView::MAX_LENGTH)
+            }
+            _ if view.text.trim().is_empty() => "Leave empty to use the Bluetooth name.".into(),
+            Some(name) => format!("Bluetooth name: {name}"),
+            None => return,
+        };
+        let style = Text::new(REGULAR, 24.0, theme.secondary)
+            .right()
+            .max_width(self.width - 364.0);
+        self.text(&hint, self.width - 42.0, 139.0, style);
+    }
+
+    fn key_panel(&self) -> Rect {
+        let key = 99.0 + (self.extra_height() / 4.0).min(50.0);
+        let height = 4.0 * key + 3.0 * KEY_GAP + 2.0 * KEY_INSET;
+        Rect::new(16.0, self.height - 16.0 - height, self.width - 32.0, height)
+    }
+
+    /// The keys of a layer, on a grid of ten columns.
+    fn keys(&self, view: &RenameView, pressed: Option<Target>) -> Vec<Key> {
+        let panel = self.key_panel();
+        let pitch = (panel.w - 2.0 * KEY_INSET + KEY_GAP) / 10.0;
+        let line = (panel.h - 2.0 * KEY_INSET + KEY_GAP) / 4.0;
+        let key = |target, face, row: usize, column: f32, columns: f32| Key {
+            target,
+            rect: Rect::new(
+                panel.x + KEY_INSET + column * pitch,
+                panel.y + KEY_INSET + row as f32 * line,
+                columns * pitch - KEY_GAP,
+                line - KEY_GAP,
+            ),
+            face,
+            is_pressed: pressed == Some(target),
+        };
+
+        let is_upper = view.layer == KeyLayer::Letters && view.shift != Shift::Off;
+        let mut keys = Vec::new();
+        for (row, characters) in view.layer.rows().into_iter().enumerate() {
+            let count = characters.chars().count() as f32;
+            // The keys of the last row share what the two beside them leave
+            let width = if row == 2 { 7.0 / count } else { 1.0 };
+            let start = (10.0 - count * width) / 2.0;
+            for (i, character) in characters.chars().enumerate() {
+                let shown = if is_upper { character.to_ascii_uppercase() } else { character };
+                let column = start + i as f32 * width;
+                keys.push(key(Target::Key(character), KeyFace::Character(shown), row, column, width));
+            }
+        }
+        let switch = |layer, label| (Target::KeyLayer(layer), KeyFace::Word(label));
+        let (beside, other) = match view.layer {
+            KeyLayer::Letters => ((Target::Shift, KeyFace::Shift(view.shift)), switch(KeyLayer::Numbers, "123")),
+            KeyLayer::Numbers => (switch(KeyLayer::Symbols, "#+="), switch(KeyLayer::Letters, "ABC")),
+            KeyLayer::Symbols => (switch(KeyLayer::Numbers, "123"), switch(KeyLayer::Letters, "ABC")),
+        };
+        keys.push(key(beside.0, beside.1, 2, 0.0, 1.5));
+        keys.push(key(Target::Backspace, KeyFace::Backspace, 2, 8.5, 1.5));
+        keys.push(key(other.0, other.1, 3, 0.0, 2.0));
+        keys.push(key(Target::Key(' '), KeyFace::Word("space"), 3, 2.0, 6.0));
+        keys.push(key(Target::SaveName, KeyFace::Word("done"), 3, 8.0, 2.0));
+        keys
+    }
+
+    fn key(&mut self, key: &Key) {
+        let theme = self.theme;
+        let is_lit = matches!(key.face, KeyFace::Shift(Shift::On | Shift::Locked));
+        let (fill, ink, press) = match key.target {
+            _ if is_lit => (theme.text.alpha(0.9), theme.backdrop[1], Some(Color::rgb(0).alpha(0.18))),
+            Target::SaveName => (theme.blue, Color::WHITE, Some(Color::WHITE.alpha(0.22))),
+            _ if key.is_pressed => (theme.tile_pressed, theme.text, None),
+            _ => (theme.tile_active, theme.text, None),
+        };
+        self.tile(key.rect, [28.0; 4], fill);
+        if let Some(press) = press.filter(|_| key.is_pressed) {
+            self.tile(key.rect, [28.0; 4], press);
+        }
+
+        let (center, middle) = (key.rect.x + key.rect.w / 2.0, key.rect.y + key.rect.h / 2.0);
+        match key.face {
+            KeyFace::Character(character) => {
+                // Marks that are hardly more than a dot are drawn larger, or they are lost at arm's length
+                let (font, size, baseline) = match character {
+                    '\'' | '"' => (SEMIBOLD, 50.0, 24.0),
+                    '.' | ',' | '•' => (SEMIBOLD, 50.0, 12.0),
+                    '_' => (SEMIBOLD, 44.0, 6.0),
+                    '-' | ':' | ';' | '~' => (SEMIBOLD, 44.0, 14.0),
+                    _ => (MEDIUM, 38.0, 13.0),
+                };
+                let text = character.encode_utf8(&mut [0; 4]).to_string();
+                self.text(&text, center, middle + baseline, Text::new(font, size, ink).centered());
+            }
+            KeyFace::Word(word) => {
+                let font = if key.target == Target::SaveName { SEMIBOLD } else { MEDIUM };
+                self.text(word, center, middle + 10.0, Text::new(font, 30.0, ink).centered());
+            }
+            KeyFace::Shift(shift) => {
+                let (x, y) = (center - 22.0, middle - 23.0);
+                if shift != Shift::Off {
+                    self.icon(Icon::SHIFT_FILLED, x, y, 44.0, ink);
+                }
+                self.icon(Icon::SHIFT, x, y, 44.0, ink);
+                if shift == Shift::Locked {
+                    self.icon(Icon::CAPS_LOCK, x, y, 44.0, ink);
+                }
+            }
+            KeyFace::Backspace => self.icon(Icon::BACKSPACE, center - 23.0, middle - 23.0, 46.0, ink),
         }
     }
 
@@ -393,7 +687,7 @@ impl<'a> Ui<'a> {
         self.tile(Rect::new(0.0, 0.0, self.width, self.height), [0.0; 4], theme.dim);
         self.targets.clear();
 
-        let sheet = Rect::new((self.width - 720.0) / 2.0, 134.0 + self.extra_height() / 2.0, 720.0, 348.0);
+        let sheet = Rect::new((self.width - 720.0) / 2.0, 166.0 + self.extra_height() / 2.0, 720.0, 348.0);
         self.glass(sheet, 48.0, theme.sheet);
         let center = self.width / 2.0;
         let title_style = Text::new(BOLD, 38.0, theme.text)
@@ -428,11 +722,7 @@ impl<'a> Ui<'a> {
     fn pair(&mut self, bt_name: &str) {
         let theme = self.theme;
         let y = self.pairing_card();
-        let back = Rect::new(self.width - 212.0, 24.0, 180.0, 76.0);
-        self.capsule(Capsule {
-            back: true,
-            ..Capsule::glass(Target::Back, self.mirror(back), "Back", 28.0, theme)
-        });
+        self.back_button();
 
         let center = self.width / 2.0;
         let max_width = self.width - 4.0 * MARGIN;
@@ -534,6 +824,14 @@ impl<'a> Ui<'a> {
         self.text(title, x + 82.0, 75.0, style);
     }
 
+    /// Leads to the screen before, from the driver's side.
+    fn back_button(&mut self) {
+        let rect = self.mirror(Rect::new(self.width - MARGIN - BACK, 24.0, BACK, BACK));
+        let pressed = self.target(Target::Back, rect.outset(12.0), true);
+        self.glass(rect, BACK / 2.0, if pressed { self.theme.glass_pressed } else { self.theme.glass });
+        self.icon(Icon::BACK, rect.x + 19.0, rect.y + 19.0, 38.0, self.theme.text);
+    }
+
     fn capsule(&mut self, capsule: Capsule) {
         const CHEVRON: f32 = 34.0;
 
@@ -584,7 +882,7 @@ impl<'a> Ui<'a> {
         if let Some(renderer) = self.renderer.as_mut() {
             let spinner = Spinner::new(renderer, x, y, radius, color);
             spinner.turn(renderer, tick);
-            self.spinner = Some(spinner);
+            self.live = Some(Live::Spinner(spinner));
         }
     }
 
@@ -708,6 +1006,26 @@ impl<'a> Ui<'a> {
     fn text(&mut self, text: &str, x: f32, baseline: f32, style: Text) {
         let (scale, style) = (self.scale, self.style(style));
         self.draw(|renderer| renderer.draw_text(text, x * scale, baseline * scale, &style));
+    }
+
+    /// Returns the end of a text that is too wide, as that is where it is being typed.
+    fn end_of(&mut self, text: &str, style: Text, max_width: f32) -> String {
+        if self.measure(text, style) <= max_width {
+            return text.into();
+        }
+        text.char_indices()
+            .skip(1)
+            .map(|(i, _)| format!("…{}", &text[i..]))
+            .find(|end| self.measure(end, style) <= max_width)
+            .unwrap_or_default()
+    }
+
+    /// Remembers what is drawn there so far.
+    fn save(&self, rect: Rect) -> Option<SavedRegion> {
+        let rect = self.snap(rect);
+        self.renderer
+            .as_ref()
+            .map(|renderer| renderer.save_region(rect))
     }
 
     /// Buttons must not depend on this, as it is 0 while they are looked for.

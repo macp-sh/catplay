@@ -214,4 +214,11 @@ impl Renderer {
         self.fb
             .blit(pixels, region.x, region.y, pixels.width as u32, pixels.height as u32);
     }
+
+    /// Like [Self::restore_region], but only where `rect` is. It has to be inside of the region, and of whole pixels.
+    pub fn restore_part(&mut self, region: &SavedRegion, rect: Rect) {
+        let (x, y) = (rect.x as u32, rect.y as u32);
+        self.fb
+            .blit_region(&region.pixels, x - region.x, y - region.y, x, y, rect.w as u32, rect.h as u32);
+    }
 }
