@@ -23,7 +23,7 @@ use catplay_util::{
 use log::{debug, error, info};
 use tokio::sync::Mutex as TokioMutex;
 
-use crate::proxy_rpc::{CarManager, CarPlayRxSession, TxAdapter, TxAdapterOp};
+use crate::proxy_rpc::{AppContext, CarManager, CarPlayRxSession, TxAdapter, TxAdapterOp, reboot_system};
 
 pub struct ProdGadgetConfig {
     pub homekit_rx: HomekitStorageRef,
@@ -127,6 +127,20 @@ impl ProdGadget {
             Ok(ProdGadgetState::Initial),
         )
     }
+
+    fn app_context(cfg: &ProdGadgetConfig, phones: &PhoneControl) -> AppContext {
+        AppContext {
+            persist_dir: cfg.persist_dir.clone(),
+            hci: cfg.hci.clone(),
+            bt_name: cfg.bt_name.clone(),
+            wifi: Some(match cfg.channel {
+                Some(channel) => format!("{}, channel {channel}", cfg.ssid),
+                None => cfg.ssid.clone(),
+            }),
+            phones: phones.clone(),
+            reboot: Arc::new(reboot_system),
+        }
+    }
 }
 
 impl AsyncShutdown for ProdGadget {
@@ -152,9 +166,9 @@ pub struct ProdGadgetSession {
 
 impl ProdGadgetSession {
     /// Starts the [CarManager] of a car that has just connected.
-    pub async fn start(car: TeardownGuard<AirPlayTransmitterProxyRef>, persist_dir: Option<PathBuf>) -> LocalResult<Self> {
+    pub async fn start(car: TeardownGuard<AirPlayTransmitterProxyRef>, context: AppContext) -> LocalResult<Self> {
         let (proxy_tx, proxy_rx) = mpsc::unbounded();
-        CarManager::new(car, proxy_rx, persist_dir)
+        CarManager::new(car, proxy_rx, context)
             .await
             .map_err(LocalError::CarSession)?
             .background();
@@ -306,7 +320,7 @@ impl Reconcilable for ProdGadget {
             debug!("Got a transmitter");
             // pending_transmitter.replace(transmitter);
 
-            let session = ProdGadgetSession::start(transmitter, self.cfg.persist_dir.clone()).await?;
+            let session = ProdGadgetSession::start(transmitter, Self::app_context(&self.cfg, &self.phones)).await?;
             self.phones.resume();
             self.last_tx.lock().unwrap().replace(session);
         }
@@ -352,7 +366,9 @@ mod tests {
     #[tokio::test]
     async fn session_is_forgotten_once_the_car_has_left() {
         let (car, transmitter) = connect_car(SimCar::default()).await;
-        let session = ProdGadgetSession::start(transmitter, None).await.unwrap();
+        let session = ProdGadgetSession::start(transmitter, AppContext::default())
+            .await
+            .unwrap();
         let last = Mutex::new(Some(session));
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(ProdGadgetSession::current(&last).is_some());
@@ -376,7 +392,7 @@ mod tests {
         })
         .await;
         assert!(matches!(
-            ProdGadgetSession::start(transmitter, None).await,
+            ProdGadgetSession::start(transmitter, AppContext::default()).await,
             Err(ProdGadgetError::CarSession(_))
         ));
     }

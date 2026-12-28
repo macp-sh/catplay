@@ -12,7 +12,7 @@ use catplay_intra::{IntraEncoder, IntraError};
 use catplay_tracing_macro::trace_time;
 use log::{info, warn};
 
-use crate::ui::UiState;
+use super::{Spinner, UI_FONT_FAMILY, UiState, assets, draw};
 
 pub struct UiRenderer {
     width: i32,
@@ -21,7 +21,8 @@ pub struct UiRenderer {
     dpi: f32,
     fb: Renderer,
     headers: BytesMut,
-    last_state: UiState,
+    /// What the framebuffer shows, and its spinner
+    drawn: Option<(UiState, Option<Spinner>)>,
     persist_dir: Option<PathBuf>,
 }
 
@@ -39,34 +40,34 @@ pub type UiResult<T> = Result<T, UiError>;
 
 impl UiRenderer {
     pub fn new(width: i32, height: i32, fps: u32, dpi: f32, persist_dir: Option<PathBuf>) -> UiResult<Self> {
+        info!("UI font family: {UI_FONT_FAMILY}");
+        let mut fb = Renderer::new(width, height);
+        assets::load_fonts(&mut fb)?;
         Ok(Self {
             width,
             height,
             fps,
             dpi,
-            fb: Renderer::new(width, height, dpi),
-            last_state: UiState::Hidden,
+            fb,
+            drawn: None,
             headers: BytesMut::new(),
             persist_dir,
         })
     }
 
-    fn render_framebuffer(&mut self, state: UiState, reset: bool) -> UiResult<()> {
-        if state == UiState::Hidden || (!reset && self.last_state == state) {
-            return Ok(());
-        }
-
-        if reset {
-            self.fb.reset(self.width, self.height, self.dpi);
-        }
-        self.fb.execute(&state.as_ops())?;
-        self.last_state = state;
-        Ok(())
-    }
-
-    #[trace_time(warn)]
+    /// Turning the spinner leaves the rest of the picture alone.
+    #[trace_time(debug)]
     pub fn update(&mut self, state: UiState) -> UiResult<()> {
-        self.render_framebuffer(state, false)
+        let spinner = match self.drawn.take() {
+            Some((drawn, spinner)) if drawn == state => spinner,
+            Some((drawn, Some(spinner))) if drawn.differs_only_in_tick(&state) => {
+                spinner.turn(&mut self.fb, state.tick);
+                Some(spinner)
+            }
+            _ => draw(&mut self.fb, &state, self.width as u32, self.height as u32)?,
+        };
+        self.drawn = Some((state, spinner));
+        Ok(())
     }
 
     pub fn avcc_config(&mut self) -> UiResult<AvccConfig> {
@@ -76,7 +77,7 @@ impl UiRenderer {
         })
     }
 
-    fn encode(&mut self) -> UiResult<BytesMut> {
+    pub(super) fn encode(&mut self) -> UiResult<BytesMut> {
         let mut out = BytesMut::new();
         let mut encoder = IntraEncoder::new(self.width, self.height, self.fps as _)?;
         encoder.update_rgba(Canvas::as_rgba(self.fb.framebuffer()), &mut out)?;
@@ -135,25 +136,25 @@ impl UiRenderer {
             return None;
         };
         let Some(cache) = self.cache_file(state) else {
-            info!("{state} keyframe cache disabled: persist_dir is not configured");
+            info!("UI keyframe cache disabled: persist_dir is not configured");
             return None;
         };
 
         match cache.load(&self.keyframe_cache_key(state)) {
             Ok(entry) => {
-                info!("Loaded {state} keyframe cache from {}", cache.path().display());
+                info!("Loaded UI keyframe cache from {}", cache.path().display());
                 Some(self.frame_from_keyframe_entry(entry, latency))
             }
             Err(KeyframeCacheFileError::NotFound) => {
-                info!("{state} keyframe cache not found at {}", cache.path().display());
+                info!("UI keyframe cache not found at {}", cache.path().display());
                 None
             }
             Err(KeyframeCacheFileError::OutOfDate) => {
-                info!("{state} keyframe cache is out of date at {}", cache.path().display());
+                info!("UI keyframe cache is out of date at {}", cache.path().display());
                 None
             }
             Err(err) => {
-                warn!("Failed to load {state} keyframe cache from {}: {err}", cache.path().display());
+                warn!("Failed to load UI keyframe cache from {}: {err}", cache.path().display());
                 None
             }
         }
@@ -172,29 +173,28 @@ impl UiRenderer {
             keyframe: frame.to_vec(),
         };
         match cache.store(&self.keyframe_cache_key(state), &entry) {
-            Ok(()) => info!("Stored {state} keyframe cache at {}", cache.path().display()),
-            Err(err) => warn!("Failed to store {state} keyframe cache at {}: {err}", cache.path().display()),
+            Ok(()) => info!("Stored UI keyframe cache at {}", cache.path().display()),
+            Err(err) => warn!("Failed to store UI keyframe cache at {}: {err}", cache.path().display()),
         }
     }
 
-    #[trace_time(warn)]
-    pub fn render_and_encode_frame(&mut self, state: UiState, latency: Duration, reset: bool) -> UiResult<EncodedVideoFrame> {
+    #[trace_time(debug)]
+    pub fn render_and_encode_frame(&mut self, state: UiState, latency: Duration) -> UiResult<EncodedVideoFrame> {
         if state.cache_file_name().is_some() {
-            info!("UI renderer requested cacheable state {state}");
+            info!("UI renderer requested a cacheable state");
         }
 
-        if !reset && let Some(frame) = self.try_load_keyframe_cache(&state, latency) {
-            self.last_state = state;
+        if let Some(frame) = self.try_load_keyframe_cache(&state, latency) {
             return Ok(frame);
         }
 
-        self.render_framebuffer(state.clone(), reset)?;
+        self.update(state.clone())?;
         let frame = self.encode()?;
         let frame_len = frame.len();
         let config = self.avcc_config()?;
 
         if state.cache_file_name().is_some() {
-            info!("Generated {state} keyframe live");
+            info!("Generated UI keyframe live");
         }
         self.store_keyframe_cache(&state, &frame);
 
@@ -224,9 +224,16 @@ impl UiRenderer {
         })
     }
 
-    #[trace_time(warn)]
-    pub fn encode_frame(&mut self, latency: Duration) -> UiResult<EncodedVideoFrame> {
-        self.render_and_encode_frame(self.last_state.clone(), latency, false)
+    #[cfg(test)]
+    pub fn framebuffer(&mut self) -> &catplay_fb::Surface {
+        self.fb.framebuffer()
+    }
+
+    /// Draws everything again, even if nothing has changed.
+    #[cfg(test)]
+    pub fn redraw(&mut self, state: &UiState) {
+        self.drawn = None;
+        self.update(state.clone()).unwrap();
     }
 
     #[cfg(test)]
@@ -235,6 +242,7 @@ impl UiRenderer {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn export_h264_to_disk(&mut self, path: PathBuf) -> UiResult<()> {
         let mut out = BytesMut::new();
         let encoded = self.encode()?;
@@ -244,71 +252,4 @@ impl UiRenderer {
 
         Ok(())
     }
-}
-
-#[test]
-fn test_render() {
-    use catplay_tracing::logger::setup_test_logger;
-    setup_test_logger(true);
-    let mut renderer = UiRenderer::new(1920, 720, 60, 168.0, None).unwrap();
-    renderer
-        .update(UiState::Connecting {
-            device: "Test".into(),
-            ticks: 2,
-        })
-        .unwrap();
-    renderer.export_img_to_disk("test.png".into()).unwrap();
-    renderer.export_h264_to_disk("test.h264".into()).unwrap();
-}
-
-#[test]
-fn test_rendered_frame_can_be_serialized_by_transmitter() {
-    use catplay_carplay::{clock::MediaClockSession, screen::ScreenFrame};
-
-    let mut renderer = UiRenderer::new(800, 480, 60, 160.0, None).unwrap();
-    let frame = renderer
-        .render_and_encode_frame(
-            UiState::Connecting {
-                device: "Test".into(),
-                ticks: 0,
-            },
-            Duration::ZERO,
-            false,
-        )
-        .unwrap();
-
-    assert!(!frame.data.is_empty(), "intra must emit the first frame without requiring a flush");
-
-    ScreenFrame::video_proxied(frame, 4, &MediaClockSession::new())
-        .expect("renderer output must be accepted by the transmitter NAL serializer");
-}
-
-#[test]
-fn test_waiting_for_connection_keyframe_cache_cycle() {
-    use catplay_tracing::logger::setup_test_logger;
-    use std::time::{Duration, SystemTime, UNIX_EPOCH};
-
-    setup_test_logger(true);
-
-    let unique = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let persist_dir = std::env::temp_dir().join(format!("catplay-ui-cache-test-{}-{unique}", std::process::id()));
-    std::fs::create_dir(&persist_dir).unwrap();
-
-    let mut renderer = UiRenderer::new(1920, 720, 60, 168.0, Some(persist_dir.clone())).unwrap();
-    renderer
-        .render_and_encode_frame(UiState::WaitingForConnection, Duration::ZERO, false)
-        .unwrap();
-
-    let cache_file = persist_dir.join("catplay_welcome.h264");
-    assert!(cache_file.exists());
-
-    renderer
-        .render_and_encode_frame(UiState::WaitingForConnection, Duration::ZERO, false)
-        .unwrap();
-
-    let _ = std::fs::remove_file(cache_file);
-    let _ = std::fs::remove_dir(persist_dir);
 }

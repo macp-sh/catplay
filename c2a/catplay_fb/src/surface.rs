@@ -1,6 +1,6 @@
 use std::mem;
 
-use crate::{Canvas, DirtyRect, FontPixelSink, RasterCanvas, RasterError};
+use crate::{Canvas, DirtyRect, RasterCanvas, RasterError};
 use catplay_cache::{ReclaimableVec, ReclaimableVecBuilder, ReclaimableVecError};
 use catplay_raster::RasterLayout;
 
@@ -144,6 +144,50 @@ impl Surface {
         Self::with_backing(width, height, layout, Backing::Owned(out))
     }
 
+    /// Averages all the pixels that make up a new one, weighted by their alpha. Enlarging falls back to [Self::resized].
+    pub fn downsampled(&self, w: u32, h: u32) -> Surface {
+        if w == 0 || h == 0 || w as i32 > self.width || h as i32 > self.height {
+            return self.resized(w, h);
+        }
+        // First source pixel, and the share that every one from there on has in the new pixel
+        let shares = |source: i32, target: u32| -> Vec<(usize, Vec<f32>)> {
+            let ratio = source as f32 / target as f32;
+            (0..target)
+                .map(|i| {
+                    let (from, to) = (i as f32 * ratio, ((i + 1) as f32 * ratio).min(source as f32));
+                    let first = from as usize;
+                    let last = (to.ceil() as usize).max(first + 1);
+                    let share = |x: usize| ((x + 1) as f32).min(to) - (x as f32).max(from);
+                    (first, (first..last).map(|x| share(x).max(0.0)).collect())
+                })
+                .collect()
+        };
+        let columns = shares(self.width, w);
+        let pixels = self.backing.pixels();
+        let mut out = Self::new(w as i32, h as i32);
+        let mut targets = out.backing.pixels_mut().iter_mut();
+        for (top, rows) in shares(self.height, h) {
+            for (left, columns) in &columns {
+                let (mut color, mut alpha, mut area) = ([0.0f32; 3], 0.0f32, 0.0f32);
+                for (y, share_y) in rows.iter().enumerate() {
+                    let row = &pixels[(top + y) * self.stride + left..];
+                    for (pixel, share_x) in row.iter().zip(columns) {
+                        let [r, g, b, a] = pixel.to_le_bytes().map(f32::from);
+                        let share = share_x * share_y;
+                        area += share;
+                        alpha += a * share;
+                        for (sum, channel) in color.iter_mut().zip([r, g, b]) {
+                            *sum += channel * a * share;
+                        }
+                    }
+                }
+                let [r, g, b] = color.map(|sum| (sum / alpha.max(f32::EPSILON) + 0.5) as u8);
+                *targets.next().expect("one target per pixel") = u32::from_le_bytes([r, g, b, (alpha / area + 0.5) as u8]);
+            }
+        }
+        out
+    }
+
     pub fn into_reclaimable(self) -> Result<ReclaimableSurface, SurfaceError> {
         let layout = RasterLayout::new(self.width, self.height, self.stride)?.check_buffer(self.backing.pixels().len())?;
         let Backing::Reclaimable(backing) = self.backing else {
@@ -270,6 +314,10 @@ impl ReclaimableSurface {
     }
 }
 
+pub trait FontPixelSink {
+    fn blend_pixel(&mut self, x: i32, y: i32, coverage: u8) -> bool;
+}
+
 impl FontPixelSink for Surface {
     fn blend_pixel(&mut self, x: i32, y: i32, coverage: u8) -> bool {
         if x < 0 || y < 0 {
@@ -339,6 +387,23 @@ mod tests {
         assert_eq!(surface.rgba(), &[1, 2, 3, 4, 9, 10, 11, 12]);
         assert!(Surface::from_rgba(2, 1, vec![0; 7]).is_none());
         assert!(Surface::from_rgba(2, 1, vec![0; 9]).is_none());
+    }
+
+    #[test]
+    fn downsampling_averages_by_area_and_alpha() {
+        let mut surface = Surface::new(4, 2);
+        surface.as_rgba().copy_from_slice(&[
+            200, 0, 0, 255, 100, 0, 0, 255, 10, 20, 30, 255, 99, 99, 99, 0, //
+            200, 0, 0, 255, 100, 0, 0, 255, 10, 20, 30, 255, 99, 99, 99, 0,
+        ]);
+        assert_eq!(surface.downsampled(2, 1).rgba(), &[150, 0, 0, 255, 10, 20, 30, 128]);
+
+        let mut surface = Surface::new(3, 1);
+        surface
+            .as_rgba()
+            .copy_from_slice(&[0, 0, 0, 255, 90, 90, 90, 255, 0, 0, 0, 255]);
+        assert_eq!(surface.downsampled(2, 1).rgba(), &[30, 30, 30, 255, 30, 30, 30, 255]);
+        assert_eq!(surface.downsampled(3, 1).rgba(), surface.rgba());
     }
 
     #[test]

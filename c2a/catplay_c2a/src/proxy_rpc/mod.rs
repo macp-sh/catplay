@@ -11,6 +11,9 @@ pub(crate) mod loopback_sim;
 mod modes_arbiter;
 mod overlay_default;
 mod overlay_manager;
+mod phone_app;
+#[cfg(test)]
+mod phone_app_tests;
 mod proxy_screen;
 mod rx_bridge;
 mod tx_adapter;
@@ -20,6 +23,7 @@ pub use car_manager::*;
 pub use modes_arbiter::*;
 pub use overlay_default::*;
 pub use overlay_manager::*;
+pub use phone_app::*;
 pub use proxy_screen::*;
 pub use rx_bridge::*;
 pub use tx_adapter::*;

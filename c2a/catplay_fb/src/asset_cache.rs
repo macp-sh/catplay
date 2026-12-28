@@ -1,6 +1,6 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map::Entry};
 
-use ab_glyph::{FontArc, InvalidFont, PxScale};
+use ab_glyph::{FontArc, InvalidFont};
 use catplay_jpeg::DecodeError as JpegDecodeError;
 use log::debug;
 
@@ -13,8 +13,8 @@ pub struct AssetCache {
 
     img_scaled: HashMap<(String, u32, u32), Surface>,
 
-    fonts: HashMap<String, FontArc>,
-    fonts_cache: HashMap<(String, u32), FontRenderer>,
+    fonts: HashMap<&'static str, FontArc>,
+    fonts_cache: HashMap<(&'static str, u32), FontRenderer>,
 }
 
 #[derive(thiserror::Error, Debug)]
@@ -83,12 +83,6 @@ impl AssetCache {
         debug!("Releasing asset {id}");
     }
 
-    pub fn release_font(&mut self, id: &str) {
-        self.fonts.retain(|k, _v| *k != id);
-        self.fonts_cache.retain(|k, _v| k.0 != id);
-        debug!("Releasing font {id}");
-    }
-
     pub fn get_scaled(&mut self, id: String, w: u32, h: u32) -> Result<&Surface, AssetCacheError> {
         let original = self
             .img_originals
@@ -100,35 +94,26 @@ impl AssetCache {
         Ok(self
             .img_scaled
             .entry((id, w, h))
-            .or_insert_with(|| original.resized(w, h)))
+            .or_insert_with(|| original.downsampled(w, h)))
     }
 
-    pub fn load_font(&mut self, id: String, data: Vec<u8>) -> Result<(), AssetCacheError> {
-        if self.fonts.contains_key(&id) {
-            return Ok(());
+    pub fn load_font(&mut self, id: &'static str, data: &'static [u8]) -> Result<(), AssetCacheError> {
+        if let Entry::Vacant(entry) = self.fonts.entry(id) {
+            entry.insert(FontArc::try_from_slice(data)?);
         }
-
-        let font = FontArc::try_from_vec(data)?;
-
-        self.fonts.insert(id.clone(), font);
         Ok(())
     }
 
-    pub fn load_font_scale(&mut self, id: String, scale: u32) -> Result<&mut FontRenderer, AssetCacheError> {
+    /// `size` is that of the em square in pixels.
+    pub fn font(&mut self, id: &'static str, size: f32) -> Result<&mut FontRenderer, AssetCacheError> {
         let font = self
             .fonts
-            .get(&id)
-            .ok_or_else(|| AssetCacheError::AssetNotFound(id.clone()))?
-            .clone();
-
-        use std::collections::hash_map::Entry;
-
-        let entry = self.fonts_cache.entry((id, scale));
-
-        Ok(match entry {
-            Entry::Occupied(e) => e.into_mut(),
-            Entry::Vacant(v) => v.insert(FontRenderer::new(font, PxScale::from(scale as f32))),
-        })
+            .get(id)
+            .ok_or_else(|| AssetCacheError::AssetNotFound(id.into()))?;
+        Ok(self
+            .fonts_cache
+            .entry((id, size.to_bits()))
+            .or_insert_with(|| FontRenderer::new(font.clone(), size)))
     }
 }
 

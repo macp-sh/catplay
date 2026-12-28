@@ -29,7 +29,7 @@ use catplay_util::{AbortOnDropHandle, EventReconciler, EventSleeper, event_selec
 use tokio::io::DuplexStream;
 
 use super::{
-    CarManager, CarPlayRxSession, TxAdapter, TxAdapterOp,
+    AppContext, CarManager, CarPlayRxSession, TxAdapter, TxAdapterOp,
     loopback_sim::{SimCar, connect, connect_car, listen},
 };
 
@@ -231,7 +231,7 @@ impl Dongle {
     async fn start() -> Self {
         let (car, transmitter) = connect_car(SimCar::default()).await;
         let (ops, op_rx) = mpsc::unbounded();
-        CarManager::new(transmitter, op_rx, None)
+        CarManager::new(transmitter, op_rx, AppContext::default())
             .await
             .unwrap()
             .background();

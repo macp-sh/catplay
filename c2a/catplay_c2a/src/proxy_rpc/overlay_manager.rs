@@ -1,21 +1,19 @@
 use super::proxy_screen::{ForwardedDisplay, FrameForwarder, ScreenProxyOp};
 use crate::{
-    proxy_rpc::OverlayPolicyDefault,
+    proxy_rpc::{AppContext, CarTraits, OverlayPolicyDefault},
     ui::{UiRenderer, UiResult, UiState},
 };
 use catplay_carplay::{
     carplay_rx::AirPlayReceiverHandleRef,
     carplay_tx::TeardownGuard,
+    msg::{CommandHidSendReport, HidDevice},
     screen::tx::{ScreenTransmitError, ScreenTransmitProxy, ScreenTransmitSink},
     video::EncodedVideoFrame,
 };
-use catplay_util::{
-    Deadline, EventReconciler, EventSleeper, EventToken, deadline, deadline_after, event_select, futures_xordered::FuturesOrdered, mpsc,
-};
+use catplay_util::{Deadline, EventSleeper, EventToken, deadline, deadline_after, event_select, futures_xordered::FuturesOrdered, mpsc};
 use futures::{FutureExt, future::BoxFuture};
 use log::{debug, error, info, warn};
 use std::{
-    mem,
     path::PathBuf,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -52,13 +50,13 @@ pub struct OverlayManager {
 }
 
 impl OverlayManager {
-    pub fn new(width: u32, height: u32, fps: u32, dpi: f32, persist_dir: Option<PathBuf>) -> Self {
+    pub fn new(context: AppContext, car: CarTraits, fps: u32, dpi: f32, hid_devices: &[HidDevice], night: bool) -> Self {
         Self {
-            width,
-            height,
+            width: car.width,
+            height: car.height,
             fps,
             dpi,
-            persist_dir,
+            persist_dir: context.persist_dir.clone(),
 
             overlay_render_queue: Default::default(),
             overlay_current: None,
@@ -72,7 +70,7 @@ impl OverlayManager {
 
             renderer: None,
 
-            policy: OverlayPolicyDefault::new(),
+            policy: OverlayPolicyDefault::new(context, car, hid_devices, night),
             lazy_screen: None,
         }
     }
@@ -109,8 +107,31 @@ impl OverlayManager {
         }
     }
 
-    pub fn on_hid_interact(&mut self) -> bool {
-        self.policy.on_hid_interact()
+    /// Returns true if the report was for CatPlay itself, so that the iPhone must not get it.
+    pub fn on_hid_report(&mut self, report: &CommandHidSendReport) -> bool {
+        self.policy.on_hid_report(report)
+    }
+
+    /// Shows CatPlay's own app instead of CarPlay.
+    pub fn open_app(&mut self) {
+        self.policy.open();
+    }
+
+    pub fn close_app(&mut self) {
+        self.policy.close();
+    }
+
+    /// True once after the user has asked for the car's own menu.
+    pub fn take_car_menu_request(&mut self) -> bool {
+        self.policy.take_car_menu_request()
+    }
+
+    pub fn set_night(&mut self, night: bool) {
+        self.policy.set_night(night);
+    }
+
+    pub fn is_overlay_shown(&self) -> bool {
+        self.overlay_current.is_some()
     }
 
     fn clear_render_queue(&mut self) {
@@ -123,6 +144,10 @@ impl OverlayManager {
         self.overlay_last_keyframe.take();
         self.next_overlay_repeat = Deadline::Never;
 
+        // What the iPhone sends until then builds on pictures that the car hasn't got
+        if let Some(screen) = self.lazy_screen.as_mut() {
+            screen.require_keyframe();
+        }
         if let Some(iphone) = self.iphone_peer.as_mut() {
             iphone.request_keyframe();
         }
@@ -154,10 +179,6 @@ impl OverlayManager {
     }
 
     fn reconcile_overlay_frame(&mut self) {
-        let Some(lazy_screen) = self.lazy_screen.as_ref() else {
-            return;
-        };
-
         // Check if we have a FIFO rendered frame to publish
         match self.overlay_render_queue.take() {
             Some(Ok(frame)) => {
@@ -175,7 +196,11 @@ impl OverlayManager {
 
         // If last overlay was rendered before SETUP, unglitch by sending a copy of the overlay keyframe
         let repeat_due = matches!(self.next_overlay_repeat, Deadline::SleepUntil(at) if at <= Instant::now());
-        if self.overlay_current.is_some() && (lazy_screen.needs_keyframe() || repeat_due) {
+        let needs_keyframe = self
+            .lazy_screen
+            .as_ref()
+            .is_some_and(|screen| screen.needs_keyframe());
+        if self.overlay_current.is_some() && (needs_keyframe || repeat_due) {
             self.send_overlay_keyframe();
         }
     }
@@ -189,6 +214,8 @@ impl OverlayManager {
         keyframe.pts = (Instant::now() + OVERLAY_LATENCY).into();
         self.next_overlay_repeat = deadline_after(OVERLAY_REPEAT);
         match lazy_screen.try_push_frame(keyframe) {
+            // Pictures are rendered one at a time, so this is the current one unless another is on its way
+            Ok(()) if self.overlay_render_queue.is_empty() => self.policy.on_shown(),
             Ok(()) => {}
             Err((ScreenTransmitError::QueueOverflow, _)) => self.next_overlay_repeat = deadline_after(OVERLAY_RETRY),
             // TODO: critical
@@ -196,13 +223,21 @@ impl OverlayManager {
         }
     }
 
-    async fn reconcile_overlay_next(&mut self) {
+    fn reconcile_overlay_next(&mut self) {
         self.policy.set_peer_state(self.peer_state());
-        let _ = self.policy.reconcile().await;
+        self.policy.reconcile(Instant::now());
 
         let next = self.policy.overlay();
         if self.overlay_current == next {
             return;
+        }
+        if let (Some(current), Some(next)) = (&self.overlay_current, &next) {
+            // Once the picture is ready, the newest state is up next. Those in between would only delay it.
+            let is_busy = !self.overlay_render_queue.is_empty();
+            let is_unseen = self.lazy_screen.is_none() && current.differs_only_in_tick(next);
+            if is_busy || is_unseen {
+                return;
+            }
         }
 
         match &next {
@@ -232,16 +267,11 @@ impl OverlayManager {
         let task = async move {
             spawn_blocking(move || {
                 let mut renderer = renderer.lock().unwrap();
-                renderer.render_and_encode_frame(next, latency, false)
+                renderer.render_and_encode_frame(next, latency)
             })
             .await
             .unwrap()
         };
-
-        if self.overlay_render_queue.len() >= 5 {
-            error!("Overlay render queue overflowing, system too slow?");
-            let _ = mem::take(&mut self.overlay_render_queue);
-        }
 
         self.overlay_render_queue.push_back(task.boxed());
     }
@@ -265,16 +295,16 @@ impl OverlayManager {
 
     pub async fn reconcile(&mut self) {
         self.reconcile_overlay_frame();
-        self.reconcile_overlay_next().await;
+        self.reconcile_overlay_next();
         self.reconcile_screen_iphone();
     }
 
     pub fn force_keyframe(&mut self) {
-        if let Some(iphone) = self.iphone_peer.as_ref() {
-            iphone.request_keyframe();
-        } else if self.overlay_current.is_some() {
+        if self.overlay_current.is_some() {
             warn!("Force keyframe: overlay frame");
             self.send_overlay_keyframe();
+        } else if let Some(iphone) = self.iphone_peer.as_ref() {
+            iphone.request_keyframe();
         }
     }
 }
@@ -307,10 +337,11 @@ pub enum OverlayPeerState {
     Connected,
     ConnectedWithoutScreen,
 }
-pub trait OverlayPolicy: EventReconciler<Error = ()> + EventSleeper {
+pub trait OverlayPolicy: EventSleeper {
     fn set_peer_state(&mut self, state: OverlayPeerState);
 
     fn overlay(&mut self) -> Option<UiState>;
 
-    fn on_hid_interact(&mut self) -> bool;
+    /// Returns true if the report was for the overlay, so that the iPhone must not get it.
+    fn on_hid_report(&mut self, report: &CommandHidSendReport) -> bool;
 }

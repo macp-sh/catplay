@@ -23,7 +23,10 @@ use catplay_carplay::{
         AirPlayReceiverHandleRef, AirPlayReceiverProfile, AirPlayReceiverSink,
         sink::{AirPlayReceiver, AirPlayReceiverHandleImpl, AirPlayServerShared},
     },
-    carplay_tx::{AirPlayTransmitter, AirPlayTransmitterBootstrap, AirPlayTransmitterProxy, AirPlayTransmitterProxyRef, TeardownGuard},
+    carplay_tx::{
+        AirPlayTransmitter, AirPlayTransmitterBootstrap, AirPlayTransmitterBootstrapError, AirPlayTransmitterProxy,
+        AirPlayTransmitterProxyRef, TeardownGuard,
+    },
     cipher::AirPlayStreamEncryption,
     clock::{MediaClockSession, TimingClient},
     events::CommandPending,
@@ -32,11 +35,11 @@ use catplay_carplay::{
         ResourceState, ResourceTransferPriority,
     },
     msg::{
-        AudioFormat, AudioType, Command, CommandHidSendReport, CommandSetNightMode, Display, HidDevice, InfoMessageResponse,
-        StreamDescriptionAudio, StreamType,
+        AudioFormat, AudioType, Command, CommandHidSendReport, CommandRequestUI, CommandSetNightMode, CommandType, Display, HidDevice,
+        InfoMessageResponse, StreamDescriptionAudio, StreamType,
     },
     rtp::{RtpReceiver, play::RtpSession, record::RtpSessionTx},
-    rtsp_frame::{HttpStatus, RtspResult},
+    rtsp_frame::{HttpStatus, RtspResponse, RtspResult},
     rtsp_session::RtspReceiver,
     screen::{
         ScreenFrame, ScreenFrameCodec, ScreenFrameHeader, ScreenOpCode,
@@ -45,6 +48,7 @@ use catplay_carplay::{
     },
     video::{AvccConfig, AvccConfigExtended, EncodedVideoFrame},
 };
+use catplay_carplay_rx_gadget::PhoneControl;
 use catplay_hap::HomekitStorageFile;
 use catplay_hid::TouchScreenSingleReport;
 use catplay_tokio::{TcpHelper, TcpSession, TcpSink, UdpSession, UdpSocketPeer};
@@ -52,7 +56,7 @@ use catplay_util::{AbortOnDropHandle, AsyncShutdown, EventReconciler, EventSleep
 use macaddr::MacAddr6;
 use tokio::sync::oneshot;
 
-use super::{CarManager, CarPlayRxSession, OverlayManager, ScreenProxy, TxAdapter, TxAdapterOp};
+use super::{AppContext, CarManager, CarPlayRxSession, CarTraits, OverlayManager, ScreenProxy, TxAdapter, TxAdapterOp};
 use crate::proxy::pcm_proxy::PcmProxyPlayer;
 
 struct CountingAllocator;
@@ -215,6 +219,15 @@ impl TcpSink<ScreenReceiverSession> for NullSink {
     }
 }
 
+fn overlay(width: u32, height: u32) -> OverlayManager {
+    let car = CarTraits {
+        width,
+        height,
+        ..Default::default()
+    };
+    OverlayManager::new(AppContext::default(), car, 60, 160.0, &[], true)
+}
+
 fn detached_handle() -> AirPlayReceiverHandleRef {
     Arc::new(AirPlayReceiverHandleImpl::new(
         None,
@@ -263,7 +276,7 @@ impl Pipeline {
         let (proxy, channel) = ScreenProxy::new(handle.clone());
         let (mut session, car_screen) = screen_transmit();
 
-        let mut overlay = OverlayManager::new(WIDTH, HEIGHT, 60, 160.0, None);
+        let mut overlay = overlay(WIDTH, HEIGHT);
         overlay.set_iphone_peer(Some(handle));
         overlay.set_iphone_peer_screen(Some(channel));
         overlay.set_car_peer(TeardownGuard::noop(car_screen));
@@ -401,7 +414,7 @@ async fn overlay_does_not_wait_for_a_full_car_queue() {
     while !car_screen.is_full() {
         car_screen.push_frame(encoded_frame(0)).await.unwrap();
     }
-    let mut overlay = OverlayManager::new(800, 480, 60, 160.0, None);
+    let mut overlay = overlay(800, 480);
     overlay.set_car_peer(TeardownGuard::noop(car_screen));
 
     let end = Instant::now() + Duration::from_millis(1500);
@@ -617,6 +630,10 @@ pub(crate) struct SimCar {
     pub modes: Arc<Mutex<Option<AirPlayModeState>>>,
     pub frame_time: Duration,
     pub without_display: bool,
+    /// Those that came from the dongle
+    pub commands: Arc<Mutex<Vec<Command>>>,
+    /// Never answers when it is asked to show its own menu.
+    pub ignores_menu_requests: bool,
 }
 
 impl SimCar {
@@ -671,6 +688,14 @@ impl AirPlayReceiverSink for SimCar {
         self.modes.lock().unwrap().replace(*modes);
     }
 
+    async fn on_command_raw(&mut self, command: &Command) -> RtspResult<RtspResponse> {
+        self.commands.lock().unwrap().push(command.clone());
+        if self.ignores_menu_requests && command.get_type() == CommandType::RequestUI {
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+        }
+        Ok(RtspResponse::new(None, HttpStatus::Ok))
+    }
+
     async fn open_screen(&mut self, _latency: Duration) -> RtspResult<ScreenReceiverSinkBox> {
         Ok(Box::new(self.clone()))
     }
@@ -723,6 +748,10 @@ fn listen_shared(sink: impl AirPlayReceiverSink, shared: AirPlayServerShared) ->
 }
 
 pub(super) async fn connect(peer_ip: SocketAddr) -> AirPlayTransmitterProxyRef {
+    connect_raw(peer_ip).await.unwrap()
+}
+
+async fn connect_raw(peer_ip: SocketAddr) -> Result<AirPlayTransmitterProxyRef, AirPlayTransmitterBootstrapError> {
     AirPlayTransmitterProxy::connect(AirPlayTransmitterBootstrap {
         homekit: HomekitStorageFile::memory(),
         peer_ip,
@@ -730,7 +759,6 @@ pub(super) async fn connect(peer_ip: SocketAddr) -> AirPlayTransmitterProxyRef {
         remote_homekit_id: None,
     })
     .await
-    .unwrap()
 }
 
 /// The dongle's connection to a car that is listening on loopback.
@@ -764,7 +792,7 @@ impl Sim {
         let dongle_shared = shared.clone();
         spawn_fork("sim_dongle", move || {
             spawn(async move {
-                let mut manager = CarManager::new(TeardownGuard::noop(connect(car_addr).await), op_rx, None)
+                let mut manager = CarManager::new(TeardownGuard::noop(connect(car_addr).await), op_rx, AppContext::default())
                     .await
                     .unwrap();
                 prepare(&mut manager);
@@ -795,16 +823,37 @@ impl Sim {
     }
 
     pub fn touch(&self, index: usize) {
+        // Taps are never merged, so every report must arrive.
+        self.touch_at(index % 2 == 0, index as u16, 0);
+    }
+
+    fn touch_at(&self, down: bool, x: u16, y: u16) {
         self.car
             .handle()
             .send_command_and_forget(Command::HidSendReport(CommandHidSendReport {
                 uuid: TOUCH_UUID.into(),
-                // Taps are never merged, so every report must arrive.
-                hid_report: TouchScreenSingleReport::new(index % 2 == 0, index as u16, 0)
-                    .to_bytes()
-                    .into(),
+                hid_report: TouchScreenSingleReport::new(down, x, y).to_bytes().into(),
                 timestamp: None,
             }));
+    }
+
+    async fn tap(&self, (x, y): (u16, u16)) {
+        self.touch_at(true, x, y);
+        self.touch_at(false, x, y);
+        // The car sends touches without waiting for an answer
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+
+    /// The user taps CatPlay's icon on the iPhone.
+    async fn tap_icon(&self) {
+        let request = Command::RequestUI(CommandRequestUI { url: None });
+        let response = self
+            .phone
+            .send_command_noresp(&request, Duration::from_secs(5))
+            .unwrap()
+            .await
+            .unwrap();
+        assert_eq!(response.status, HttpStatus::Ok);
     }
 
     /// Waits for the next command the dongle has passed on.
@@ -1069,16 +1118,236 @@ async fn change_modes_without_a_usable_answer_does_not_hold_back_modes() {
     .expect("the iPhone's modes never reached the car");
 }
 
+/// Where the buttons of CatPlay's app are on the simulated car's screen, which is for left-hand drive.
+const CAR_PLAY_BUTTON: (u16, u16) = (141, 63);
+const CAR_MENU_BUTTON: (u16, u16) = (362, 63);
+
+#[tokio::test]
+async fn catplay_opens_on_top_of_carplay_and_keeps_its_touches() {
+    let (screen, _drain, shown) = slow_car_screen(Duration::from_millis(5));
+    let sim = Sim::start(SimCar::default(), move |manager| {
+        manager.set_car_screen(TeardownGuard::noop(screen));
+    })
+    .await;
+    let (_answers, received) = sim.record_touches();
+    let (_video, _) = sim.stream_video().await;
+    let touches = || std::mem::take(&mut *received.lock().unwrap()).len();
+    let frames = async || {
+        let before = shown.load(Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        shown.load(Ordering::Relaxed) - before
+    };
+
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    sim.tap((600, 300)).await;
+    assert_eq!(touches(), 2, "CarPlay has the screen");
+    assert!(frames().await > 15);
+
+    sim.tap_icon().await;
+    sim.tap((1270, 710)).await;
+    assert_eq!(touches(), 0, "touches went through to the iPhone");
+    let app_frames = frames().await;
+    assert!(app_frames <= 4, "{app_frames} frames although the picture stands still");
+
+    sim.keyframe_wanted.store(false, Ordering::Relaxed);
+    sim.tap(CAR_PLAY_BUTTON).await;
+    assert_eq!(touches(), 0);
+    assert!(frames().await > 15, "the iPhone's video did not go on");
+    sim.tap((600, 300)).await;
+    assert_eq!(touches(), 2);
+
+    let commands = sim.car.commands.lock().unwrap();
+    assert!(
+        commands
+            .iter()
+            .all(|command| command.get_type() != CommandType::RequestUI),
+        "the car was bothered"
+    );
+}
+
+#[tokio::test]
+async fn car_menu_is_requested_from_the_car() {
+    let sim = Sim::start(SimCar::default(), |_| {}).await;
+    let (_answers, received) = sim.record_touches();
+    let (_video, _) = sim.stream_video().await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    sim.tap_icon().await;
+    sim.tap(CAR_MENU_BUTTON).await;
+    let requests = sim
+        .car
+        .commands
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|command| command.get_type() == CommandType::RequestUI)
+        .count();
+    assert_eq!(requests, 1);
+    assert_eq!(received.lock().unwrap().len(), 0);
+
+    // The app is gone, in case the car comes back to CarPlay
+    sim.tap((600, 300)).await;
+    assert_eq!(received.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn button_of_the_car_leads_from_the_app_to_carplay() {
+    let sim = Sim::start(SimCar::default(), |_| {}).await;
+    let (_answers, received) = sim.record_touches();
+    let (_video, _) = sim.stream_video().await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    sim.tap_icon().await;
+    let request = Command::RequestUI(CommandRequestUI { url: None });
+    let response = sim.car.handle().send_command(request).unwrap();
+    assert_eq!(response.await.unwrap().status, HttpStatus::Ok);
+    sim.tap((600, 300)).await;
+    assert_eq!(received.lock().unwrap().len(), 2);
+}
+
+/// Simulated iPhones say that this is their address.
+const SIM_PHONE: MacAddr6 = MacAddr6::new(0xFF, 0xEE, 0xDD, 0xCC, 0xBB, 0xAA);
+
+#[tokio::test]
+async fn session_tells_who_is_connected_until_it_ends() {
+    let phones = PhoneControl::default();
+    let (ops, _rx) = mpsc::unbounded();
+    let (iphone, addr) = listen(CarPlayRxSession::new(TxAdapter::new(ops)).with_phone_control(phones.clone()));
+    assert_eq!(phones.status().connected, None);
+    let server = spawn(run_until_closed(iphone));
+    let _phone = tokio::time::timeout(Duration::from_secs(1), connect_raw(addr)).await;
+    let peer = phones.status().connected.expect("nobody is connected");
+    assert_eq!(peer.bt_mac, Some(SIM_PHONE));
+    assert_eq!(peer.name, "iPhone");
+    drop(server);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(phones.status().connected, None);
+}
+
+#[tokio::test]
+async fn dismissed_iphone_is_turned_away() {
+    let phones = PhoneControl::default();
+    phones.disconnect(Some(SIM_PHONE));
+    let (ops, _rx) = mpsc::unbounded();
+    let (iphone, addr) = listen(CarPlayRxSession::new(TxAdapter::new(ops)).with_phone_control(phones.clone()));
+    let _server = spawn(run_until_closed(iphone));
+    let phone = tokio::time::timeout(Duration::from_secs(5), connect_raw(addr))
+        .await
+        .expect("no answer");
+    assert!(phone.is_err());
+    assert_eq!(phones.status().connected, None);
+}
+
+async fn run_until_closed(mut iphone: RtspHelper) {
+    while iphone.reconcile().await.is_ok() {
+        iphone.sleep().await;
+    }
+}
+
+/// Connects another iPhone to the same dongle, and expects it to be turned away.
+async fn try_to_connect(sim: &Sim, phones: PhoneControl, shared: AirPlayServerShared) {
+    let session = CarPlayRxSession::new(TxAdapter::new(sim.ops.clone())).with_phone_control(phones);
+    let (iphone, addr) = listen_shared(session, shared);
+    let _server = spawn(run_until_closed(iphone));
+    let phone = tokio::time::timeout(Duration::from_secs(5), connect_raw(addr))
+        .await
+        .expect("no answer");
+    assert!(phone.is_err(), "it was let in");
+    drop(phone);
+    tokio::time::sleep(Duration::from_millis(700)).await;
+}
+
+#[tokio::test]
+async fn iphone_that_is_turned_away_does_not_end_the_session_of_another() {
+    let sim = Sim::start(SimCar::default(), |_| {}).await;
+    let (_answers, received) = sim.record_touches();
+    let (_video, pushed) = sim.stream_video().await;
+    let touches = || std::mem::take(&mut *received.lock().unwrap()).len();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    // The user has dismissed it
+    let phones = PhoneControl::default();
+    phones.disconnect(Some(SIM_PHONE));
+    try_to_connect(&sim, phones, AirPlayServerShared::new()).await;
+    sim.tap((600, 300)).await;
+    assert_eq!(touches(), 2);
+
+    // It is welcome, but the other one was faster
+    try_to_connect(&sim, PhoneControl::default(), sim.shared.clone()).await;
+    sim.tap((600, 300)).await;
+    assert_eq!(touches(), 2);
+    let before = pushed.load(Ordering::Relaxed);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(pushed.load(Ordering::Relaxed) > before, "the video has stopped");
+}
+
 #[tokio::test]
 async fn late_goodbye_of_an_iphone_does_not_end_the_session_of_the_next() {
     let sim = Sim::start(SimCar::default(), |_| {}).await;
     let (_answers, received) = sim.record_touches();
+    let _video = sim.stream_video().await;
     let handle = detached_handle();
     sim.ops
         .unbounded_send(TxAdapterOp::IphoneDisconnected { handle })
         .unwrap();
-    sim.touch(0);
-    sim.touch(1);
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    sim.tap((600, 300)).await;
+    assert_eq!(received.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn finger_that_is_down_while_the_app_opens_is_lifted_on_the_iphone() {
+    let sim = Sim::start(SimCar::default(), |_| {}).await;
+    let _video = sim.stream_video().await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    sim.touch_at(true, 600, 300);
+    let down = sim.next_command().await;
+    sim.tap_icon().await;
+    let expected = |down| {
+        Some(
+            TouchScreenSingleReport::new(down, 600, 300)
+                .to_bytes()
+                .to_vec(),
+        )
+    };
+    let report = |mut command: CommandPending| {
+        command.respond_ok();
+        match command.command() {
+            Command::HidSendReport(report) => Some(report.hid_report.as_ref().to_vec()),
+            _ => None,
+        }
+    };
+    assert_eq!(report(down), expected(true));
+    assert_eq!(report(sim.next_command().await), expected(false));
+
+    // The rest of the touch is for nobody
+    let (_answers, received) = sim.record_touches();
+    sim.touch_at(true, 610, 300);
+    sim.touch_at(false, 610, 300);
+    sim.tap(CAR_PLAY_BUTTON).await;
+    assert_eq!(received.lock().unwrap().len(), 0);
+    sim.tap((600, 300)).await;
+    assert_eq!(received.lock().unwrap().len(), 2, "the app was not left");
+}
+
+#[tokio::test]
+async fn car_may_ignore_the_request_for_its_menu() {
+    let car = SimCar {
+        ignores_menu_requests: true,
+        ..Default::default()
+    };
+    let mut sim = Sim::start(car, |_| {}).await;
+    let (_answers, received) = sim.record_touches();
+    let _video = sim.stream_video().await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    sim.tap_icon().await;
+    sim.tap(CAR_MENU_BUTTON).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(
+        sim.car_session_ended
+            .try_recv()
+            .is_err_and(|err| err == oneshot::error::TryRecvError::Empty),
+        "the car's session is over"
+    );
+    sim.tap((600, 300)).await;
     assert_eq!(received.lock().unwrap().len(), 2);
 }

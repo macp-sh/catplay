@@ -5,7 +5,7 @@ use catplay_carplay::{
     clock::{MediaClockBox, NtpU64},
     events::CommandPending,
     modes::{ChangeModesResponse, ResourceTransferPriority},
-    msg::{Command, CommandType, ControllerFeature, Display, HidDevice, InfoMessageResponse},
+    msg::{Command, CommandRequestUI, CommandType, ControllerFeature, HidDevice, InfoMessageResponse},
     rtsp_frame::{HttpStatus, RtspError, RtspResponse, RtspResult},
     screen::tx::ScreenTransmitProxy,
     video::Pts,
@@ -18,7 +18,6 @@ use log::{debug, error, info, warn};
 use macaddr::MacAddr6;
 use std::{
     collections::VecDeque,
-    path::PathBuf,
     str::FromStr,
     sync::Arc,
     time::{Duration, Instant},
@@ -27,9 +26,10 @@ use std::{
 use crate::{
     audiov2::AudioProxyUtil,
     proxy_rpc::{
-        AltScreenManager, ModesArbiter, TxAdapterOp,
+        AltScreenManager, AppContext, CarTraits, ModesArbiter, TxAdapterOp,
         car_to_iphone_command_task::{CarToIphoneCommandTask, CarToIphoneCommandTaskOutput},
         hid_forwarder::HidForwarder,
+        hid_touch_layout::TouchLayout,
         overlay_manager::OverlayManager,
     },
     session_status::{ConnectedGuard, Peer},
@@ -88,22 +88,30 @@ enum CarManagerError {
 }
 
 impl CarManager {
+    #[cfg(not(test))]
+    const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
+    #[cfg(test)]
+    const COMMAND_TIMEOUT: Duration = Duration::from_secs(1);
+
     pub async fn new(
         car: TeardownGuard<AirPlayTransmitterProxyRef>,
         proxy_rx: mpsc::UnboundedReceiver<TxAdapterOp>,
-        persist_dir: Option<PathBuf>,
+        context: AppContext,
     ) -> RtspResult<Self> {
         let info = car.info_cached();
         let car_media_clock = car.media_clock();
         let screen = info.displays.first().ok_or(RtspError::Unknown)?;
 
-        let (width, height, fps, dpi) = (
-            screen.width_pixels,
-            screen.height_pixels,
-            screen.max_fps.unwrap_or(30),
-            screen.dpi(),
-        );
-        let overlay = OverlayManager::new(width, height, fps, dpi, persist_dir);
+        let (fps, dpi) = (screen.max_fps.unwrap_or(30), screen.dpi());
+        let traits = CarTraits {
+            width: screen.width_pixels,
+            height: screen.height_pixels,
+            right_hand_drive: info.right_hand_drive.to_bool(),
+            menu: car_menu_name(info).into(),
+        };
+        log_touchscreens(&info.hid_devices);
+        let night_mode = *info.night_mode.clone().unwrap_or_default();
+        let overlay = OverlayManager::new(context, traits, fps, dpi, &info.hid_devices, night_mode);
 
         Ok(Self {
             car_media_clock,
@@ -117,7 +125,7 @@ impl CarManager {
             tx_closed: None,
 
             tx_queue: Default::default(),
-            night_mode: *info.night_mode.clone().unwrap_or_default(),
+            night_mode,
             modes: ModesArbiter::new(&info.modes),
             initial_screen_steal_attempted: false,
             pending_screen_setup: Default::default(),
@@ -267,6 +275,10 @@ impl CarManager {
         self.flush_modes();
 
         self.overlay.reconcile().await;
+        if self.overlay.take_car_menu_request() {
+            info!("Opening the car's own menu");
+            self.request_car_menu();
+        }
 
         if let Some(screen) = self.alt_screen.reconcile().await {
             self.schedule_alt_screen_teardown(screen);
@@ -546,12 +558,20 @@ impl CarManager {
     pub fn on_iphone_command(&mut self, command: &Command, response: oneshot::Sender<RtspResponse>) {
         // Received over Wi-Fi; blocks RX RTSP thread
 
-        const TIMEOUT: Duration = Duration::from_secs(10);
-        let command = command.clone();
-        let car = self.car_state.clone();
+        if command.get_type() == CommandType::RequestUI {
+            info!("Opening CatPlay as the user has tapped its icon");
+            self.overlay.open_app();
+            // The iPhone gets no more touches from here on, so it would wait for a finger that is down now
+            if let Some(hid) = self.hid.as_mut() {
+                hid.lift_fingers();
+            }
+            let _ = response.send(RtspResponse::new(None, HttpStatus::Ok));
+            return;
+        }
 
+        let command = command.clone();
         let proxy = match command.get_type() {
-            CommandType::DuckAudio | CommandType::UnduckAudio | CommandType::HidSetInputMode | CommandType::RequestUI => true,
+            CommandType::DuckAudio | CommandType::UnduckAudio | CommandType::HidSetInputMode => true,
             CommandType::DisableBluetooth => {
                 let command = command.clone();
                 let task = spawn(async move {
@@ -572,28 +592,7 @@ impl CarManager {
 
         if proxy {
             info!("Proxying iPhone command {command:?}");
-
-            self.tx_queue.push_back(
-                async move {
-                    // Send command over USB; blocks with 10s timeout
-                    let start = Instant::now();
-
-                    match car.send_command_noresp(&command, TIMEOUT)?.await {
-                        Ok(resp) => {
-                            info!("Car responded after {:?} with {resp:?}", Instant::now() - start);
-                            let _ = response.send(resp);
-                            Ok(())
-                        }
-                        Err(err) => {
-                            // Error is Closed/Timeout: critical to session's sanity
-                            error!("Car did not respond to command {command:?}: {err}");
-                            let _ = response.send(RtspResponse::new(None, HttpStatus::InternalServerError));
-                            Err(err)
-                        }
-                    }
-                }
-                .boxed(),
-            );
+            self.send_to_car(command, response);
         } else {
             if command.get_type() != CommandType::ModesChanged {
                 warn!("Ignored iPhone command type {}", command.get_type());
@@ -601,6 +600,54 @@ impl CarManager {
 
             let _ = response.send(RtspResponse::new(None, HttpStatus::Ok));
         }
+    }
+
+    /// Passes a command of the iPhone on to the car over USB, after everything that is waiting already.
+    fn send_to_car(&mut self, command: Command, response: oneshot::Sender<RtspResponse>) {
+        let car = self.car_state.clone();
+        self.tx_queue.push_back(
+            async move {
+                let start = Instant::now();
+
+                match car
+                    .send_command_noresp(&command, Self::COMMAND_TIMEOUT)?
+                    .await
+                {
+                    Ok(resp) => {
+                        info!("Car responded after {:?} with {resp:?}", Instant::now() - start);
+                        let _ = response.send(resp);
+                        Ok(())
+                    }
+                    Err(err) => {
+                        // Error is Closed/Timeout: critical to session's sanity
+                        error!("Car did not respond to command {command:?}: {err}");
+                        let _ = response.send(RtspResponse::new(None, HttpStatus::InternalServerError));
+                        Err(err)
+                    }
+                }
+            }
+            .boxed(),
+        );
+    }
+
+    /// Asks the car to show its own menu. It may ignore that, as CarPlay goes on just the same.
+    fn request_car_menu(&mut self) {
+        let car = self.car_state.clone();
+        self.tx_queue.push_back(
+            async move {
+                let command = Command::RequestUI(CommandRequestUI { url: None });
+                let answer = match car.send_command_noresp(&command, Self::COMMAND_TIMEOUT) {
+                    Ok(answer) => answer.await,
+                    Err(err) => Err(err),
+                };
+                match answer {
+                    Ok(answer) => info!("Car answered the request for its own menu: {answer:?}"),
+                    Err(err) => warn!("Car did not answer the request for its own menu: {err}"),
+                }
+                Ok(())
+            }
+            .boxed(),
+        );
     }
 
     async fn dispatch_car_command(&mut self, cmd: CommandPending) {
@@ -637,7 +684,7 @@ impl CarManager {
             let report = hid.clone();
             cmd.respond_ok();
 
-            if self.overlay.on_hid_interact()
+            if !self.overlay.on_hid_report(&report)
                 && let Some(forwarder) = self.hid.as_mut()
             {
                 forwarder.push(report);
@@ -645,8 +692,19 @@ impl CarManager {
             return;
         }
 
-        if let Command::SetNightMode(mode) = cmd.command() {
-            self.night_mode = mode.night_mode;
+        match cmd.command() {
+            Command::SetNightMode(mode) => {
+                self.night_mode = mode.night_mode;
+                self.overlay.set_night(mode.night_mode);
+            }
+            // The user has pressed a button of the car that leads to CarPlay
+            Command::RequestUI(_) => self.overlay.close_app(),
+            Command::ForceKeyFrame(_) if self.overlay.is_overlay_shown() => {
+                self.overlay.force_keyframe();
+                cmd.respond_ok();
+                return;
+            }
+            _ => {}
         }
 
         if let Command::ChangeModes(cm) = cmd.command() {
@@ -719,13 +777,13 @@ impl CarManager {
                 self.overlay.force_keyframe();
                 cmd.respond_ok();
             }
-            Command::HidSendReport(_) => {
-                self.overlay.on_hid_interact();
-                // Generic UI interaction/clicked any button
+            Command::HidSendReport(report) => {
+                self.overlay.on_hid_report(report);
                 cmd.respond_ok();
             }
             Command::SetNightMode(v) => {
                 self.night_mode = v.night_mode;
+                self.overlay.set_night(v.night_mode);
                 cmd.respond_ok();
             }
             Command::RequestUI(_) => {
@@ -753,6 +811,35 @@ fn negotiate_proxied_features(offered: &[ControllerFeature], car_enabled: &[Cont
         .collect()
 }
 
+/// Notes the descriptors of the car's touchscreens, as every car has its own and they decide where a touch is.
+fn log_touchscreens(devices: &[HidDevice]) {
+    let is_touchscreen =
+        |device: &&HidDevice| device.name.to_lowercase().contains("touch") || TouchLayout::parse(device.hid_descriptor.as_ref()).is_some();
+    for device in devices.iter().filter(is_touchscreen) {
+        let descriptor = device.hid_descriptor.as_ref();
+        info!(
+            "Touchscreen {} has a descriptor of {} bytes: {}",
+            device.name,
+            descriptor.len(),
+            to_hex(descriptor)
+        );
+    }
+}
+
+fn to_hex(data: &[u8]) -> String {
+    data.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// What to call the car's own menu. Suppliers put their own name first, so the brand can be in any of these.
+fn car_menu_name(info: &InfoMessageResponse) -> &'static str {
+    let label = info.oem_icon_label.as_deref().unwrap_or_default();
+    let is_volkswagen = [info.manufacturer.as_str(), info.model.as_str(), label]
+        .iter()
+        .flat_map(|name| name.split(|c: char| !c.is_alphanumeric()))
+        .any(|word| word.eq_ignore_ascii_case("VW") || word.eq_ignore_ascii_case("Volkswagen"));
+    if is_volkswagen { "VW Menu" } else { "Car Menu" }
+}
+
 /// Keeps only the main display while preserving the car's complete HID list.
 fn restrict_to_main_display(info: &mut InfoMessageResponse) {
     info.displays.truncate(1);
@@ -772,6 +859,29 @@ impl Drop for CarManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use catplay_carplay::msg::Display;
+
+    #[test]
+    fn descriptors_are_logged_as_plain_hex() {
+        assert_eq!(to_hex(&[0x05, 0x0D, 0x09, 0xFF]), "050d09ff");
+    }
+
+    #[test]
+    fn car_menu_is_named_after_volkswagen_only() {
+        let name = |manufacturer: &str, model: &str, label: Option<&str>| {
+            car_menu_name(&InfoMessageResponse {
+                manufacturer: manufacturer.into(),
+                model: model.into(),
+                oem_icon_label: label.map(Into::into),
+                ..Default::default()
+            })
+        };
+        // What the MIB2.5 of a VW says
+        assert_eq!(name("HARMAN", "VW 3701", Some("Volkswagen")), "VW Menu");
+        assert_eq!(name("Volkswagen", "MIB3", None), "VW Menu");
+        assert_eq!(name("Mercedes-Benz", "MB_B-H-3", Some("Mercedes")), "Car Menu");
+        assert_eq!(name("Honda", "CVWX", None), "Car Menu");
+    }
 
     /// Subset of the features offered by the iPhone in the logs of issue #40.
     const IPHONE_OFFERED: [ControllerFeature; 5] = [

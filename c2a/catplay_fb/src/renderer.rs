@@ -1,250 +1,217 @@
-use core::fmt;
-use std::{path::PathBuf, time::Instant};
+use std::collections::HashMap;
 
-use ab_glyph::InvalidFont;
-use log::{debug, warn};
+use crate::{AssetCache, AssetCacheError, Backdrop, Canvas, Color, Fill, Mask, PathStyle, Rect, Surface};
 
-use crate::{Anchor, AssetCache, AssetCacheError, Canvas, DirtyRect, Surface, TextAlign, UiRect, resolve_rect};
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AssetType {
-    Image,
-    Font,
-}
-
-#[derive(Clone, PartialEq)]
-pub enum RenderOp {
-    SetBackground {
-        rgba: u32,
-    },
-
-    LoadAsset {
-        id: String,
-        path: PathBuf,
-        asset_type: AssetType,
-    },
-    ReleaseAsset {
-        id: String,
-    },
-    ReleaseFont {
-        id: String,
-    },
-
-    LoadAssetConst {
-        id: &'static str,
-        buf: &'static [u8],
-        asset_type: AssetType,
-    },
-
-    BlitAsset {
-        id: String,
-        rect: UiRect,
-    },
-
-    SetTextColor {
-        argb: u32,
-    },
-
-    DrawText {
-        text: String,
-        rect: UiRect,
-
-        align: TextAlign,
-        font_id: String,
-        font_size_pt: f32,
-        color: u32, // 0xRRGGBBAA
-    },
-}
-
-impl fmt::Debug for RenderOp {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::SetBackground { rgba } => f.debug_struct("SetBackground").field("rgba", rgba).finish(),
-            Self::LoadAsset { id, path, asset_type } => f
-                .debug_struct("LoadAsset")
-                .field("id", id)
-                .field("path", path)
-                .field("asset_type", asset_type)
-                .finish(),
-            Self::LoadAssetConst { id, asset_type, .. } => f
-                .debug_struct("LoadAssetConst")
-                .field("id", id)
-                .field("asset_type", asset_type)
-                .finish(),
-            Self::BlitAsset { id, rect } => f
-                .debug_struct("BlitAsset")
-                .field("id", id)
-                .field("rect", rect)
-                .finish(),
-            Self::SetTextColor { argb } => f.debug_struct("SetTextColor").field("argb", argb).finish(),
-            Self::DrawText {
-                text,
-                rect,
-                align,
-                font_id,
-                font_size_pt,
-                color,
-            } => f
-                .debug_struct("DrawText")
-                .field("text", text)
-                .field("rect", rect)
-                .field("align", align)
-                .field("font_id", font_id)
-                .field("font_size_pt", font_size_pt)
-                .field("color", color)
-                .finish(),
-            Self::ReleaseAsset { id } => f.debug_struct("ReleaseAsset").field("id", id).finish(),
-            Self::ReleaseFont { id } => f.debug_struct("ReleaseFont").field("id", id).finish(),
-        }
-    }
-}
+/// Draws a screen, and keeps what is costly to make between frames: scaled images, glyphs, icons and the backdrop.
 pub struct Renderer {
     fb: Surface,
-    dpi: f32,
     assets: AssetCache,
-
-    current_text_rgb: u32,
+    icons: HashMap<(&'static str, u32, u32), Mask>,
+    backdrop: Option<(Backdrop, Surface)>,
+    opacity: f32,
 }
 
 #[derive(thiserror::Error, Debug)]
 pub enum RenderError {
-    #[error("Invalid font: {0}")]
-    InvalidFont(#[from] InvalidFont),
     #[error("IO: {0}")]
     Io(#[from] std::io::Error),
-    #[error("Unknown font: {0}")]
-    UnknownFont(String),
-    #[error("Unknown asset: {0}")]
-    UnknownAsset(String),
     #[error("Assets caching error: {0}")]
     AssetsCache(#[from] AssetCacheError),
-    #[error("No font selected")]
-    NoFontSelected,
+    #[error("Unreadable path: {0}")]
+    InvalidPath(&'static str),
 
     #[cfg(feature = "export")]
     #[error("Failed to export image: {0}")]
     ImageExportError(#[from] crate::SurfaceSaveError),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextAlign {
+    Left,
+    Center,
+    Right,
+}
+
+/// How to draw a line of text.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TextStyle {
+    /// Given to [Renderer::load_font]
+    pub font: &'static str,
+    /// Size of the em square in pixels
+    pub size: f32,
+    pub color: Color,
+    /// Which part of the text is at its position
+    pub align: TextAlign,
+    /// Longer text is cut and ends in an ellipsis.
+    pub max_width: Option<f32>,
+}
+
+/// Pixels to be put back later.
+pub struct SavedRegion {
+    pixels: Surface,
+    x: u32,
+    y: u32,
+}
+
 impl Renderer {
-    pub fn new(width: i32, height: i32, dpi: f32) -> Self {
+    pub fn new(width: i32, height: i32) -> Self {
         Self {
             fb: Surface::new(width, height),
-            dpi,
             assets: AssetCache::new(),
-            current_text_rgb: 0,
+            icons: HashMap::new(),
+            backdrop: None,
+            opacity: 1.0,
         }
-    }
-
-    pub fn reset(&mut self, width: i32, height: i32, dpi: f32) {
-        self.dpi = dpi;
-        self.fb = Surface::new(width, height);
     }
 
     #[cfg(feature = "export")]
-    pub fn export_to_disk(&self, path: PathBuf) -> Result<(), RenderError> {
+    pub fn export_to_disk(&self, path: std::path::PathBuf) -> Result<(), RenderError> {
         self.fb.save_surface(path)?;
-        Ok(())
-    }
-
-    pub fn execute(&mut self, ops: &[RenderOp]) -> Result<(), RenderError> {
-        for op in ops {
-            let start = Instant::now();
-            match op {
-                RenderOp::SetBackground { rgba } => {
-                    Canvas::fill(&mut self.fb, *rgba);
-
-                    let dirty = DirtyRect {
-                        x: 0,
-                        y: 0,
-                        w: self.fb.width as _,
-                        h: self.fb.height as _,
-                    };
-                    debug!("Background dirty: {dirty:?}");
-                    self.fb.add_dirty(dirty);
-                }
-                RenderOp::LoadAsset { id, path, asset_type } => match asset_type {
-                    AssetType::Image => {
-                        self.assets.load(id.clone(), path)?;
-                    }
-                    AssetType::Font => {
-                        self.assets.load_font(id.clone(), std::fs::read(path)?)?;
-                    }
-                },
-                RenderOp::LoadAssetConst { id, buf, asset_type } => match asset_type {
-                    AssetType::Image => {
-                        self.assets.load_buf((*id).into(), buf)?;
-                    }
-                    AssetType::Font => {
-                        self.assets.load_font((*id).into(), (*buf).into())?;
-                    }
-                },
-                RenderOp::BlitAsset { id, rect } => {
-                    let rect = resolve_rect(*rect, self.fb.width, self.fb.height, self.dpi);
-                    let asset = self.assets.get_scaled(id.clone(), rect.w, rect.h)?;
-                    Canvas::blit(&mut self.fb, asset, rect.x, rect.y, rect.w, rect.h);
-
-                    debug!("Blit asset dirty: {rect:?}");
-                    self.fb.add_dirty(rect);
-                }
-                RenderOp::SetTextColor { argb } => {
-                    self.current_text_rgb = *argb;
-                    self.fb.set_pen_color(*argb);
-                }
-                RenderOp::DrawText {
-                    text,
-                    rect,
-                    align,
-                    font_id,
-                    font_size_pt,
-                    color,
-                } => {
-                    let r = resolve_rect(*rect, self.fb.width, self.fb.height, self.dpi);
-                    let (rx, ry, rw, rh) = (r.x, r.y, r.w, r.h);
-                    let px = font_size_pt * self.dpi / 72.0;
-
-                    let font_renderer = self
-                        .assets
-                        .load_font_scale((*font_id).clone(), px.round() as _)?;
-
-                    self.fb.set_pen_color(*color);
-
-                    let (mut pen_x, baseline_y) = match rect.anchor {
-                        Anchor::BaselineLeft => (rx as f32, ry as f32),
-                        Anchor::BaselineCenter => (rx as f32 + rw as f32 / 2.0, ry as f32),
-                        Anchor::BaselineRight => (rx as f32 + rw as f32, ry as f32),
-                        _ => (rx as f32 + rw as f32 / 2.0, ry as f32 + rh as f32 / 2.0),
-                    };
-
-                    match align {
-                        TextAlign::Left => {}
-                        TextAlign::Center => {
-                            let tw = font_renderer.measure_text_width(text);
-                            pen_x -= tw / 2.0;
-                        }
-                        TextAlign::Right => {
-                            let tw = font_renderer.measure_text_width(text);
-                            pen_x -= tw;
-                        }
-                    }
-
-                    let dirty = font_renderer.draw_text(&mut self.fb, pen_x, baseline_y, text);
-                    if let Some(dirty) = dirty {
-                        debug!("Text dirty: {dirty:?}");
-                        self.fb.add_dirty(dirty);
-                    }
-                }
-                RenderOp::ReleaseAsset { id } => self.assets.release_img(id),
-                RenderOp::ReleaseFont { id } => self.assets.release_font(id),
-            }
-
-            warn!("Finished OP {op:?} in {:?}", Instant::now() - start);
-        }
-
         Ok(())
     }
 
     pub fn framebuffer(&mut self) -> &mut Surface {
         &mut self.fb
+    }
+
+    pub fn load_image(&mut self, id: &'static str, data: &[u8]) -> Result<(), RenderError> {
+        Ok(self.assets.load_buf(id.into(), data)?)
+    }
+
+    pub fn load_font(&mut self, id: &'static str, data: &'static [u8]) -> Result<(), RenderError> {
+        Ok(self.assets.load_font(id, data)?)
+    }
+
+    /// Applies to everything but the backdrop from here on.
+    pub fn set_opacity(&mut self, opacity: f32) {
+        self.opacity = opacity;
+    }
+
+    fn with_opacity<T>(&mut self, fill: &Fill, draw: impl FnOnce(&mut Surface, &Fill) -> T) -> T {
+        let opacity = self.opacity;
+        if opacity == 1.0 {
+            return draw(&mut self.fb, fill);
+        }
+        match fill {
+            Fill::Solid(color) => draw(&mut self.fb, &Fill::Solid(color.faded(opacity))),
+            Fill::Vertical(stops) => {
+                let stops: Vec<_> = stops
+                    .iter()
+                    .map(|(offset, color)| (*offset, color.faded(opacity)))
+                    .collect();
+                draw(&mut self.fb, &Fill::Vertical(&stops))
+            }
+        }
+    }
+
+    /// Replaces the whole picture. Only computed when it differs from the last one.
+    pub fn draw_backdrop(&mut self, backdrop: &Backdrop) {
+        if !self
+            .backdrop
+            .as_ref()
+            .is_some_and(|(last, _)| last == backdrop)
+        {
+            let mut surface = Surface::new(self.fb.width, self.fb.height);
+            backdrop.paint(&mut surface);
+            self.backdrop = Some((*backdrop, surface));
+        }
+        let (_, surface) = self.backdrop.as_ref().expect("backdrop was just painted");
+        self.fb
+            .blit(surface, 0, 0, surface.width as u32, surface.height as u32);
+    }
+
+    /// Radii are in the order top left, top right, bottom right, bottom left.
+    pub fn fill_round_rect(&mut self, rect: Rect, radii: [f32; 4], fill: &Fill) {
+        self.with_opacity(fill, |fb, fill| fb.fill_round_rect(rect, radii, fill));
+    }
+
+    pub fn stroke_round_rect(&mut self, rect: Rect, radii: [f32; 4], width: f32, fill: &Fill) {
+        self.with_opacity(fill, |fb, fill| fb.stroke_round_rect(rect, radii, width, fill));
+    }
+
+    pub fn fill_circle(&mut self, x: f32, y: f32, radius: f32, color: Color) {
+        self.fill_round_rect(
+            Rect::new(x - radius, y - radius, 2.0 * radius, 2.0 * radius),
+            [radius; 4],
+            &Fill::Solid(color),
+        );
+    }
+
+    pub fn draw_line(&mut self, from: (f32, f32), to: (f32, f32), width: f32, color: Color) {
+        self.fb
+            .draw_line(from, to, width, color.faded(self.opacity));
+    }
+
+    /// Draws SVG path data made for a square of `units` at a size in pixels.
+    pub fn draw_path(
+        &mut self,
+        data: &'static str,
+        units: f32,
+        (x, y): (f32, f32),
+        size: f32,
+        style: PathStyle,
+        color: Color,
+    ) -> Result<(), RenderError> {
+        use std::collections::hash_map::Entry;
+
+        let width = match style {
+            PathStyle::Fill => 0.0,
+            PathStyle::Stroke(width) => width,
+        };
+        let mask = match self
+            .icons
+            .entry((data, size.to_bits(), f32::to_bits(width)))
+        {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => entry.insert(Mask::from_path(data, units, size, style).ok_or(RenderError::InvalidPath(data))?),
+        };
+        self.fb
+            .blend_mask(mask, x.round() as i32, y.round() as i32, color.faded(self.opacity));
+        Ok(())
+    }
+
+    /// Draws an image as a square, cut to round corners.
+    pub fn draw_image(&mut self, id: &str, x: i32, y: i32, size: u32, radius: f32) -> Result<(), RenderError> {
+        let image = self.assets.get_scaled(id.into(), size, size)?;
+        self.fb.blend_image(image, x, y, radius);
+        Ok(())
+    }
+
+    pub fn measure_text(&mut self, text: &str, style: &TextStyle) -> Result<f32, RenderError> {
+        Ok(self.assets.font(style.font, style.size)?.measure(text))
+    }
+
+    pub fn draw_text(&mut self, text: &str, x: f32, baseline: f32, style: &TextStyle) -> Result<(), RenderError> {
+        let font = self.assets.font(style.font, style.size)?;
+        let text = match style.max_width {
+            Some(max_width) => font.elide(text, max_width),
+            None => text.into(),
+        };
+        let x = match style.align {
+            TextAlign::Left => x,
+            TextAlign::Center => x - font.measure(&text) / 2.0,
+            TextAlign::Right => x - font.measure(&text),
+        };
+        let (fb, color) = (&mut self.fb, style.color.faded(self.opacity));
+        font.draw(&text, x, baseline, |mask, x, y| fb.blend_mask(mask, x, y, color));
+        Ok(())
+    }
+
+    /// Remembers the pixels under something that is about to be drawn, so that it can be drawn anew without the rest.
+    pub fn save_region(&self, rect: Rect) -> SavedRegion {
+        let clamp = |v: f32, max: i32| v.clamp(0.0, max as f32) as u32;
+        let (x, y) = (clamp(rect.x.floor(), self.fb.width), clamp(rect.y.floor(), self.fb.height));
+        let right = clamp((rect.x + rect.w).ceil(), self.fb.width);
+        let bottom = clamp((rect.y + rect.h).ceil(), self.fb.height);
+        let (w, h) = (right.saturating_sub(x), bottom.saturating_sub(y));
+        let mut pixels = Surface::new(w as i32, h as i32);
+        pixels.blit_region(&self.fb, x, y, 0, 0, w, h);
+        SavedRegion { pixels, x, y }
+    }
+
+    pub fn restore_region(&mut self, region: &SavedRegion) {
+        let pixels = &region.pixels;
+        self.fb
+            .blit(pixels, region.x, region.y, pixels.width as u32, pixels.height as u32);
     }
 }

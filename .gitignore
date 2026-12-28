@@ -1,2 +1,4 @@
 /target
 */target
+# Fonts that must not be published, see c2a/catplay_c2a/build.rs
+/c2a/catplay_c2a/assets/fonts/override/
