@@ -19,8 +19,12 @@ fn read_as_string(path: &str) -> io::Result<String> {
     Ok(String::from_utf8_lossy(&fs::read(path)?).trim().to_string())
 }
 
-fn verify_function(udc: &str, path: &str) -> GadgetResult<()> {
-    let function = read_as_string(path).map_err(|e| GadgetError::FailedUdcStatusCheck(e.into()))?;
+fn verify_function(udc: &str, path: &str, allow_missing: bool) -> GadgetResult<()> {
+    let function = match read_as_string(path) {
+        Ok(function) => function,
+        Err(err) if allow_missing && err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(GadgetError::FailedUdcStatusCheck(err.into())),
+    };
     let function = function.trim();
 
     if !function.is_empty() && !function.starts_with("iphone") {
@@ -31,6 +35,15 @@ fn verify_function(udc: &str, path: &str) -> GadgetResult<()> {
         });
     }
     Ok(())
+}
+
+/// Dual-role controllers like ChipIdea (i.MX6UL `ci_hdrc`) unregister their UDC
+/// sysfs node while switched to host mode after a CarPlay role switch.
+fn udc_may_be_absent(status: &GadgetStatus) -> bool {
+    matches!(
+        status,
+        GadgetStatus::RoleSwitch { .. } | GadgetStatus::Accessory(_) | GadgetStatus::RoleSwitchFailed | GadgetStatus::Unbind
+    )
 }
 
 pub struct PhoneGadgetDriver {
@@ -312,13 +325,30 @@ impl PhoneGadgetDriver {
     }
 
     pub fn status(&self) -> GadgetStatus {
-        if let Err(err) = verify_function(&self.udc, &self.function_path) {
-            return GadgetStatus::Error(err);
-        }
+        Self::status_with(
+            &self.udc,
+            &self.function_path,
+            || Self::get_status(&self.device_name),
+        )
+    }
 
-        match Self::get_status(&self.device_name) {
-            Err(err) => GadgetStatus::Error(err),
+    fn status_with(udc: &str, function_path: &str, mut read_status: impl FnMut() -> GadgetResult<GadgetStatus>) -> GadgetStatus {
+        let status = match read_status() {
+            Err(err) => return GadgetStatus::Error(err),
             Ok(v) => v,
+        };
+
+        match verify_function(udc, function_path, udc_may_be_absent(&status)) {
+            Ok(()) => status,
+            // Re-read status once if the UDC disappeared right as g_iphone entered host mode.
+            Err(GadgetError::FailedUdcStatusCheck(err)) if err.kind() == io::ErrorKind::NotFound => {
+                match read_status() {
+                    Ok(refreshed) if udc_may_be_absent(&refreshed) => refreshed,
+                    Ok(_) => GadgetStatus::Error(GadgetError::FailedUdcStatusCheck(err)),
+                    Err(status_err) => GadgetStatus::Error(status_err),
+                }
+            }
+            Err(err) => GadgetStatus::Error(err),
         }
     }
 
@@ -353,5 +383,118 @@ impl Drop for PhoneGadgetDriver {
         if self.ownership {
             let _ = self.unregister();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_dir(label: &str) -> std::path::PathBuf {
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("catplay-{label}-{}-{nonce}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn verify_function_allows_missing_udc_only_when_permitted() {
+        let dir = temp_dir("udc-missing");
+        let missing = dir.join("function");
+        let path = missing.to_str().unwrap();
+
+        assert!(verify_function("ci_hdrc.1", path, true).is_ok());
+        assert!(matches!(
+            verify_function("ci_hdrc.1", path, false),
+            Err(GadgetError::FailedUdcStatusCheck(_))
+        ));
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn verify_function_still_rejects_foreign_gadget_and_non_missing_errors() {
+        let dir = temp_dir("udc-foreign");
+        let file = dir.join("function");
+        let path = file.to_str().unwrap();
+
+        for valid in ["", "iphone-ci_hdrc.1\n", "iphone\n"] {
+            fs::write(&file, valid).unwrap();
+            assert!(verify_function("ci_hdrc.1", path, false).is_ok());
+            assert!(verify_function("ci_hdrc.1", path, true).is_ok());
+        }
+
+        fs::write(&file, "ncm_gadget\n").unwrap();
+        assert!(matches!(
+            verify_function("ci_hdrc.1", path, true),
+            Err(GadgetError::UnexpectedGadgetFunction { found, .. }) if found == "ncm_gadget"
+        ));
+
+        // Reading a directory returns EISDIR, not ENOENT, so it must still error.
+        assert!(matches!(
+            verify_function("ci_hdrc.1", dir.to_str().unwrap(), true),
+            Err(GadgetError::FailedUdcStatusCheck(_))
+        ));
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn udc_absence_matches_host_mode_and_unbind_states() {
+        let accessory = GadgetStatus::Accessory(AccessoryData {
+            vid: "1a96".into(),
+            pid: "201a".into(),
+            manufacturer: "AUDI AG".into(),
+            product: "iAP2 NCM Accessory".into(),
+            ncm: Some("eth0".into()),
+        });
+        for allowed in [
+            GadgetStatus::RoleSwitch { is_carplay: true },
+            accessory,
+            GadgetStatus::RoleSwitchFailed,
+            GadgetStatus::Unbind,
+        ] {
+            assert!(udc_may_be_absent(&allowed), "{allowed:?}");
+        }
+        for required in [
+            GadgetStatus::Initial,
+            GadgetStatus::Bind,
+            GadgetStatus::Enabled,
+            GadgetStatus::Disabled,
+            GadgetStatus::Suspended,
+        ] {
+            assert!(!udc_may_be_absent(&required), "{required:?}");
+        }
+    }
+
+    #[test]
+    fn status_rereads_once_when_udc_disappears_during_role_switch_race() {
+        let dir = temp_dir("udc-race");
+        let missing = dir.join("function");
+        let path = missing.to_str().unwrap();
+
+        let mut calls = 0;
+        let status = PhoneGadgetDriver::status_with("ci_hdrc.1", path, || {
+            calls += 1;
+            Ok(if calls == 1 {
+                GadgetStatus::Enabled
+            } else {
+                GadgetStatus::RoleSwitch { is_carplay: true }
+            })
+        });
+        assert_eq!(calls, 2);
+        assert_eq!(status, GadgetStatus::RoleSwitch { is_carplay: true });
+
+        // Still fails if the re-read stays in a device-mode state.
+        let mut steady_calls = 0;
+        let err_status = PhoneGadgetDriver::status_with("ci_hdrc.1", path, || {
+            steady_calls += 1;
+            Ok(GadgetStatus::Enabled)
+        });
+        assert_eq!(steady_calls, 2);
+        assert!(matches!(err_status, GadgetStatus::Error(GadgetError::FailedUdcStatusCheck(_))));
+
+        fs::remove_dir_all(dir).unwrap();
     }
 }

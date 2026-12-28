@@ -13,7 +13,16 @@ impl UdcHelper {
     pub fn resolve_udc_name(udc: Option<&str>) -> io::Result<Option<String>> {
         let ret = match udc {
             None => Self::default_udc_name().ok(),
-            Some(udc) => Self::udc_names()?.into_iter().find(|name| name == udc),
+            Some(udc) => Self::udc_names()?
+                .into_iter()
+                .find(|name| name == udc)
+                .or_else(|| {
+                    // Dual-role controllers like ChipIdea remove /sys/class/udc/<udc> while in host mode.
+                    let role_path = Path::new("/sys/class/usb_role")
+                        .join(format!("{udc}-role-switch"))
+                        .join("role");
+                    role_path.exists().then(|| udc.to_string())
+                }),
         };
         Ok(ret)
     }

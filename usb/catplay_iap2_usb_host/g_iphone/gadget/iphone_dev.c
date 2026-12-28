@@ -2,6 +2,7 @@
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/container_of.h>
+#include <linux/delay.h>
 #include <linux/usb.h>
 #include <linux/sysfs.h>
 #include <linux/kmod.h>
@@ -14,6 +15,9 @@
 
 /* Host settle time plus rebind debounce; no worker sleeps during this delay. */
 #define IPHONE_ROLE_SWITCH_REBIND_DELAY_MS 2000
+/* Dual-role controllers like ChipIdea recreate their UDC asynchronously after host teardown. */
+#define IPHONE_UDC_BIND_RETRY_COUNT 25
+#define IPHONE_UDC_BIND_RETRY_DELAY_MS 20
 #define IPHONE_RECOVERY_COMMAND "/usr/bin/carlinkit_otalib usboot"
 #define IPHONE_RECOVERY_COMMAND_GADGET "/usr/bin/carlinkit_otalib gadget"
 
@@ -196,6 +200,7 @@ static int iphone_dev_unbind_gadget(struct iphone_dev_data *data, int reason)
 static int iphone_dev_bind_gadget(struct iphone_dev_data *data)
 {
 	int ret;
+	int attempt;
 
 	if (data->driver_registered)
 		return 0;
@@ -207,7 +212,12 @@ static int iphone_dev_bind_gadget(struct iphone_dev_data *data)
 	}
 
 	pr_info("iPhone: registering gadget\n");
-	ret = c2a_usb_composite_probe(&data->driver->drv);
+	for (attempt = 0; attempt < IPHONE_UDC_BIND_RETRY_COUNT; attempt++) {
+		ret = c2a_usb_composite_probe(&data->driver->drv);
+		if ((ret != -EBUSY && ret != -ENODEV) || READ_ONCE(data->runtime_stopped))
+			break;
+		msleep(IPHONE_UDC_BIND_RETRY_DELAY_MS);
+	}
 	if (ret) {
 		pr_warn("iPhone: gadget register failed: %d\n", ret);
 		return ret;
