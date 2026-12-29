@@ -3,6 +3,7 @@
 //! Drawing a screen also tells where its buttons are, so both can't disagree.
 
 use catplay_fb::{Backdrop, Color, Fill, Glow, Rect, RenderError, Renderer, SavedRegion, TextAlign, TextStyle};
+use macaddr::MacAddr6;
 
 use super::{
     ConnectPhase, KeyLayer, MainView, PhoneDetail, PhoneRow, PhoneRowStatus, RenameView, Screen, Shift, Target, UiState,
@@ -371,7 +372,7 @@ impl<'a> Ui<'a> {
         let row_width = if is_paged { list.w - 78.0 - GAP } else { list.w };
         for (i, phone) in main.phones.iter().enumerate() {
             let rect = self.mirror(Rect::new(list.x, top + i as f32 * row, row_width, row));
-            self.phone(phone, rect, (i == 0, i + 1 == main.phones.len()));
+            self.phone(phone, main.phones.get(i + 1), rect, i == 0);
         }
         if is_paged {
             self.pager(main, Rect::new(list.x + list.w - 78.0, top, 78.0, list.h));
@@ -396,7 +397,9 @@ impl<'a> Ui<'a> {
     fn action(&mut self, target: Target, rect: Rect, group: (bool, bool), icon: Icon, label: &str, subtitle: Option<&str>, enabled: bool) {
         let pressed = self.target(target, rect, enabled);
         self.group_row(rect, group, if pressed { self.theme.tile_pressed } else { self.theme.tile });
-        if !group.1 {
+        // Beside a highlight it would look like a part of that, and make its edge uneven
+        let is_beside_pressed = matches!(self.pressed, Some(Target::PairNewPhone | Target::Disconnect));
+        if !group.1 && !is_beside_pressed {
             self.divider(rect, rect.x + 96.0);
         }
         self.fade(enabled);
@@ -423,7 +426,7 @@ impl<'a> Ui<'a> {
     }
 
     /// The iPhone itself, and on the driver's side the button that leads to [Self::phone_detail].
-    fn phone(&mut self, phone: &PhoneRow, rect: Rect, (is_first, is_last): (bool, bool)) {
+    fn phone(&mut self, phone: &PhoneRow, next: Option<&PhoneRow>, rect: Rect, is_first: bool) {
         const INFO: f32 = 112.0;
 
         let theme = self.theme;
@@ -434,7 +437,7 @@ impl<'a> Ui<'a> {
             (false, false) => theme.tile,
         };
         let radius = |is_round| if is_round { CORNER } else { 0.0 };
-        let (top, bottom) = (radius(is_first), radius(is_last));
+        let (top, bottom) = (radius(is_first), radius(next.is_none()));
         let (left, right) = ([top, 0.0, 0.0, bottom], [0.0, top, bottom, 0.0]);
         let ((row_x, row_corners), (info_x, info_corners)) = match self.right_hand_drive {
             true => ((rect.x, left), (rect.x + rect.w - INFO, right)),
@@ -448,8 +451,20 @@ impl<'a> Ui<'a> {
         let info = Rect::new(info_x, rect.y, INFO, rect.h);
         let pressed = self.target(Target::PhoneInfo(phone.mac), info, true);
         self.tile(info, info_corners, color(pressed));
-        if !is_last {
-            self.divider(rect, row.x + 96.0);
+        if let Some(next) = next {
+            // Beside a highlight it would look like a part of that, and make its edge uneven
+            let pressed = self.pressed;
+            let is_plain = |target: fn(MacAddr6) -> Target| {
+                [phone, next]
+                    .iter()
+                    .all(|phone| phone.status != PhoneRowStatus::Connected && pressed != Some(target(phone.mac)))
+            };
+            if is_plain(Target::Phone) {
+                self.divider(row, row.x + 96.0);
+            }
+            if self.right_hand_drive && is_plain(Target::PhoneInfo) {
+                self.divider(info, info.x);
+            }
         }
 
         let center = info.x + INFO / 2.0;

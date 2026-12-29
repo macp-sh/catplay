@@ -403,12 +403,64 @@ fn pressed_button_looks_different_where_it_is() {
                 .filter(|i| before[i * 4..i * 4 + 4] != after[i * 4..i * 4 + 4])
                 .collect();
             assert!(changed.len() > 1000, "{target:?} shows no sign of being pressed");
+            // The divider above it goes too
+            let rect = rect.outset(1.0);
             assert!(
                 changed
                     .iter()
                     .all(|i| rect.contains((i % 1264) as f32, (i / 1264) as f32)),
                 "{target:?} changed something else"
             );
+        }
+    }
+}
+
+#[test]
+fn highlighted_rows_have_straight_edges() {
+    let main = |connected: u8| {
+        let mut view = main_view();
+        for phone in &mut view.phones {
+            phone.status = if phone.mac == mac(connected) {
+                PhoneRowStatus::Connected
+            } else {
+                PhoneRowStatus::Paired
+            };
+        }
+        state(Screen::Main(view))
+    };
+    let pressed = |target| UiState {
+        pressed: Some(target),
+        ..main(1)
+    };
+    let mut renderer = renderer((1264, 640));
+    for (state, target) in [
+        (main(2), Target::Phone(mac(2))),
+        (main(3), Target::Phone(mac(3))),
+        (pressed(Target::Phone(mac(3))), Target::Phone(mac(3))),
+        (pressed(Target::PhoneInfo(mac(3))), Target::PhoneInfo(mac(3))),
+        (pressed(Target::PairNewPhone), Target::PairNewPhone),
+        (pressed(Target::Disconnect), Target::Disconnect),
+    ] {
+        for right_hand_drive in [true, false] {
+            let state = UiState {
+                right_hand_drive,
+                ..state.clone()
+            };
+            let (_, rect) = targets(&state, 1264, 640)
+                .into_iter()
+                .find(|(other, _)| *other == target)
+                .unwrap();
+            let picture = pixels(&mut renderer, &state);
+            // Away from the round corners, and from what is beside the action
+            let (left, right) = (rect.x as usize + 32, (rect.x + rect.w) as usize - 32);
+            let (top, bottom) = (rect.y as usize, (rect.y + rect.h) as usize);
+            // The lines on both sides of an edge are as bright as those next to them
+            for (line, beside) in [(top - 1, top - 2), (top, top + 1), (bottom - 1, bottom - 2), (bottom, bottom + 1)] {
+                for x in left..right {
+                    let at = |y: usize| picture[(y * 1264 + x) * 4];
+                    assert!(at(line).abs_diff(at(beside)) <= 3, "{target:?} at {x}, {line} in {state}");
+                }
+            }
         }
     }
 }
