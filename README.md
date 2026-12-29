@@ -14,7 +14,7 @@ For all other supported dongles (Ingenic X1600, Allwinner V821B/V851S/V553, Anyk
 - **On-screen phone rename:** CarPlay keyboard to set friendly names per paired iPhone (persisted via BlueZ alias)
 - **GPS & Now Playing sync:** Forwards the car's GPS and seek commands to the iPhone, and Now Playing metadata to the car
 - **Automatic iOS Wi-Fi unglitching:** Detects and recovers iPhones that accept CarPlay invites without connecting
-- **Video, audio, touch & session fixes:** Non-blocking video forwarding, the intended 75 ms latency for main high audio (was 32 ms), touch-move coalescing and stuck-touch fix, ChipIdea UDC rebind handling, and cleaner connect/disconnect behaviour
+- **Video, audio, touch & session fixes:** Non-blocking video forwarding, touch-move coalescing and stuck-touch fix, ChipIdea UDC rebind handling, and cleaner connect/disconnect behaviour
 
 <p align="center">
   <img src="./docs/ui-preview.webp" alt="CatPlay selection menu, phone switching, phone details, on-screen rename keyboard, and pairing screens" width="760">
