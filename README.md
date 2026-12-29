@@ -1,82 +1,53 @@
-<img src="./c2a/catplay_c2a/assets/logo_hires.png" width="300">
+<img src="./c2a/catplay_c2a/assets/catplay-ios-icon-256.png" alt="CatPlay" width="128">
 
-## CatPlay
+## CatPlay (Carlinkit 5.0 U2AC Fork)
 
-CatPlay is a complete implementation of CarPlay protocol, dual-role(transmitter/receiver) with both USB and WiFi/Bluetooth support.
+This repository is a fork of [catplay-labs/catplay](https://github.com/catplay-labs/catplay) focused on adding beta support for the **Carlinkit 5.0 (U2AC)** hardware (`NXP i.MX6UL` + `Broadcom BCM4358`), along with UI, iAP2, and stability improvements.
 
-This includes implementations of AirPlay, HomeKit, MFi and iAP2 protocols; as well as all the necessary "glue" for the embedded Linux ecosystem.
+For all other supported dongles (Ingenic X1600, Allwinner V821B/V851S/V553, Anyka), see the [upstream repository](https://github.com/catplay-labs/catplay).
 
-It **DOES NOT** require any CarPlay SDKs to run - everything has been implemented from scratch - in Rust.
+### Added hardware support
+- **Carlinkit 5.0 (U2AC):** NXP i.MX6UL SoC + Broadcom BCM4358 Wi-Fi/Bluetooth radio (paired with the `u2ac-imx6ul` branch of [macp-sh/catplay-firmware](https://github.com/macp-sh/catplay-firmware))
 
-Thanks to that, the project stays independent of quirks assosciated with given versions of CarPlay SDK frozen in time, as well as issues caused by lack of memory safety in the SDK.
+### Feature & stability changes over upstream
+- **Multi-iPhone switcher UI:** Always-dark UI with a CarPlay app to switch, disconnect, and forget paired iPhones
+- **On-screen phone rename:** CarPlay keyboard to set friendly names per paired iPhone (persisted via BlueZ alias)
+- **GPS & Now Playing sync:** Forwards the car's GPS and seek commands to the iPhone, and Now Playing metadata to the car
+- **Automatic iOS Wi-Fi unglitching:** Detects and recovers iPhones that accept CarPlay invites without connecting
+- **Video, audio, touch & session fixes:** Non-blocking video forwarding, the intended 75 ms latency for main high audio (was 32 ms), touch-move coalescing and stuck-touch fix, ChipIdea UDC rebind handling, and cleaner connect/disconnect behaviour
 
-## Why?
+<p align="center">
+  <img src="./docs/ui-preview.webp" alt="CatPlay selection menu, phone switching, phone details, on-screen rename keyboard, and pairing screens" width="760">
+</p>
 
-CarPlay modding has been almost dead over last few years, and dominated entirely by buggy closed-source Chineese firmwares.
+## What is CatPlay?
 
-I got a popular Carlinkit wireless-to-wired adapter, but it's software quality and stability was extremely bad.
+CatPlay is a from-scratch, dual-role (transmitter/receiver) implementation of the CarPlay protocol in Rust, including AirPlay, HomeKit, MFi, and iAP2, with both USB and Wi-Fi/Bluetooth support. It requires no proprietary CarPlay SDK and runs on wireless CarPlay dongles equipped with an Apple MFi chip using a custom embedded Linux firmware.
 
-CatPlay was created so I could finally enjoy flawless wireless CarPlay in my car ;) 
+## Quick start (Beta)
 
-The project comes with it's own "**Carplay2Air**" software, which right now is almost at feature parity with Carlinkit,
-while offering much better performance and stability.
+| Port Status | Marketing ID | SoC | Radio | Release | Flashing guide |
+|-------------|--------------|-----|-------|---------|----------------|
+| 🧪 Beta | Carlinkit 5.0 (U2AC) | NXP i.MX6UL | BCM4358 | [Releases](https://github.com/macp-sh/catplay/releases) | [Carlinkit 5.0 U2AC.md](https://github.com/macp-sh/catplay-firmware/blob/u2ac-imx6ul/docs/Carlinkit%205.0%20U2AC.md) |
 
-## Running
-CatPlay is designed to run on so-called "wireless CarPlay dongles"; this is because an Apple MFi chip is a requirement to run it.  
-  
-CatPlay ships with a custom, heavily customized Yocto-based firmware.
-
-## Firmware
-The main CatPlay firmware port is the Carlinkit Mini Ultra (Ingenic X1600EN/AIC8800D80) port.  
-As a result of heavy R&D, from the first public release it already offers unmatched levels of performance, stability and boot time.  
-
-## Quick start
-
-| Port Status     | Marketing ID                                                            | SoC               | Radio      | Vendor ID                  | Bundle                                                                                                          | Flashing tut                                                                                                             |
-|-----------------|-------------------------------------------------------------------------|-------------------|------------|----------------------------|-----------------------------------------------------------------------------------------------------------------|--------------------------------------------------------------------------------------------------------------------------|
-| ✅ Stable        | Carlinkit Mini Ultra 1<br>Wooboobox M5<br>Wooboobox M6<br>Wooboobox M11 | Ingenic X1600     | AIC8800D80 | AX1800M                    | [x1600-aic8800d80.7z](https://github.com/catplay-labs/catplay/releases/latest/download/x1600-aic8800d80.7z) | [Carlinkit Mini Ultra.md](https://github.com/catplay-labs/catplay-firmware/blob/master/docs/Carlinkit%20Mini%20Ultra.md) |
-| ✅ Stable        | Carlinkit Mini Ultra 1<br>Wooboobox B12<br>EKIY EC03                    | Allwinner V821B   | RTL8733BS  | ly5190<br>ly5166<br>ly5101 | [v821b-rtl8733bs.7z](https://github.com/catplay-labs/catplay/releases/latest/download/v821b-rtl8733bs.7z)       | [V821.md](https://github.com/catplay-labs/catplay-firmware/blob/master/docs/V821.md)                                     |
-| ✅ Beta          | Wooboobox T2                                                            | Allwinner V851S   | AIC8800D80 | V851S3                     | [v851s3-aic8800d80.7z](https://github.com/catplay-labs/catplay/releases/latest/download/v851s3-aic8800d80.7z)   | [V851S.md](https://github.com/catplay-labs/catplay-firmware/blob/master/docs/V851S.md)                                   |
-| ✅ Beta          | Carlinkit Mini Ultra 6                                                  | Allwinner V553    | AIC8800D80 | V553                       | [v553-aic8800d80.7z](https://github.com/catplay-labs/catplay/releases/latest/download/v553-aic8800d80.7z)       | [V851S.md](https://github.com/catplay-labs/catplay-firmware/blob/master/docs/V851S.md)                                   |
-| ✅ Beta          | Carlinkit Mini Ultra 3<br>Carlinkit CCPA-C2Air                          | Allwinner V821B   | AIC8800D80 | -                          | [v821b-aic8800d80.7z](https://github.com/catplay-labs/catplay/releases/latest/download/v821b-aic8800d80.7z)       | [V821.md](https://github.com/catplay-labs/catplay-firmware/blob/master/docs/V821.md)                                     |
-| ✅ Beta          | Carlinkit Mini Ultra 1                                                  | Anyka AN3918AV130 | AIC8800D80 | AK3918AN                   | [ak3918av130-aic8800d80.7z](https://github.com/catplay-labs/catplay/releases/latest/download/ak3918av130-aic8800d80.7z) | [Anyka.md](https://github.com/catplay-labs/catplay-firmware/blob/master/docs/Anyka.md)                                   |
-| ⏳ Port in queue | Carlinkit 3.0/4.0/5.0                                                   | IMX6ULL           | -          | -                          | -                                                                                                               | -                                                                                                                        |
-| ⏳ Port in queue | Carlinkit CCPA-C2Air                                                    | Axera AX520       | AIC8800D80 | -                          | -                                                                                                               | -                                                                                                                        |
-
-Not sure which to flash?  
-Future releases will ship a script which can ID your dongle.    
-For now, you can just try both stable releases and rest assured that the process protects against bricking incompatible dongles - it just won't progress.  
-If neither of them works, you're likely on the incompatible side right now.
+> **Warning, read before flashing:** The "Carlinkit 5.0 (U2AC)" product name covers multiple hardware revisions. Verify the release SHA-256 before flashing. The installer stops before writing unless it finds an **i.MX6UL** SoC and a **BCM4358** radio, and it saves your **stock flash backup** to the USB stick: keep that file. Never flash another dongle's backup, and never write the unsigned image directly with a chip programmer. Change the default Wi-Fi/SSH password after setup.
 
 ## Car compatibility
 
-Some incompatibilities with different cars are expected at this stage (resulting in no detection of the dongle).  
-The reasons for this have _mostly_ been mapped, however fixing them requires some trial-and-error with live access to given car, which will continue to happen over time.
+Tested on this fork:
 
-| Car                    | HU                                | OS                   | Compatible | Issues | Carplay SDK |
-|------------------------|-----------------------------------|----------------------|------------|--------|-------------|
-| Mercedes W213          | NTG5.5                            | Windows Embedded (?) | Yes        | None   | 280.33.12.1 |
-| Mercedes 2018-2020     | MBUX 1 NTG 6.0                    | Linux 3.18           | Yes*       | None   | 320.17.3    |
-| SEAT Leon 5F (2019)    | TechniSat MIB2/MST2               | QNX                  | Yes        | None   | 210.81      |
-| Audi/Porsche ~2020 era | HARMAN MIB2/MHI2                  | QNX                  | Yes        | None   | 210.81      |
-| Mazda 3                | Desay SV                          | Unknown              | Yes        | None   | 320.17.6    |
-| Peugeot 208 II (2023)  | Continental NAC W4                | Linux                | Yes*       | None   | Unknown     |
-| Peugeot 2018-2019      | Continental NAC W3                | Linux                | Yes*       | None   | Unknown     |
-| Hyundai Solaris        | Hyundai Mobis (Telechips TCC802x) | Linux                | Yes        | None   | 320.17.3    |
+| Car | Head Unit | Compatible | Issues |
+|-----|-----------|------------|--------|
+| VW Golf | MIB2 | Yes | None |
 
-\* compatibility might be limited to Ingenic port
+Other head units may work (see [upstream's compatibility list](https://github.com/catplay-labs/catplay#car-compatibility) for vehicles tested on other CatPlay ports), though head-unit quirks are expected during beta. If you test another vehicle, please open an issue with your car/head unit, iOS version, chip markings, and logs (with Bluetooth MAC addresses, phone names, and Wi-Fi credentials removed).
 
 ## iOS compatibility
-Only iOS 26+ was tested.
-
-## CarPlay Ultra mode
-
-Note that CarPlay Ultra mode is currently not supported.  
-If you have a spare Aston Martin 2025 with CarPlay Ultra collecting dust, please consider donating it towards the project to help development!  
-(DM me for shipping instructions)
+Tested on iOS 27.
 
 ## Known limitations
-- incomplete GPS sync
-- incomplete "now playing" sync
-- aggresive reconnects (pulling the dongle in and out several times) after few random times, trigger an iOS bug that makes it such that _all_ CarPlay invites will be ignored, until you pull out the phone and _manually_ disconnect the Wi-Fi network. there is however one way to detect this and unglitch the phone remotely, which may be implemented in the future.
-- remembering the dongle's network as "auto connect" is a trigger for the exact same iOS bug. please never do this
+- **Beta hardware scope:** Only Carlinkit 5.0 (U2AC) with i.MX6UL + BCM4358 is targeted by this fork.
+- **iOS Wi-Fi Auto-Join:** Leave Auto-Join disabled for the dongle's Wi-Fi network. Joining Wi-Fi before Bluetooth finishes triggers an iOS stuck-invite state. Automatic unglitching recovers it after a short delay, provided the `hostapd` control socket is active.
+
+## Building from source
+Full firmware images are built via [macp-sh/catplay-firmware](https://github.com/macp-sh/catplay-firmware) (`u2ac-imx6ul` branch). Source builds of `catplay_c2a` embed the bundled Inter font by default (see `c2a/catplay_c2a/build.rs`).
