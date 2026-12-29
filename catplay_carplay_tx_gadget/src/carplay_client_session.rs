@@ -713,7 +713,7 @@ impl CsmSession for CarPlayClientSession {
                 // )?;
             }
 
-            // Asks for location if an iPhone is already waiting for it
+            // Asks for location if an iPhone is already waiting for it and there is no power to negotiate first
             self.bridge.on_car_authenticated();
             /*
                        NowPlayingUpdate { media_item: Some(MediaItem { persistent_id: None, title: None, media_type: [], rating: None, playback_duration_in_ms: None, album_persistent_id: None, album_title: None, album_track_number: None, album_track_count: None, album_disc_number: None, album_disc_count: None, artist_persistent_id: None, artist: None, album_artist_persistent_id: None, album_artist: None, genre_persistent_id: None, genre: None, composer_persistent_id: None, composer: None, is_part_of_compilation: None, is_like_supported: None, is_ban_supported: None, is_liked: None, is_banned: None, is_resident_on_device: None, artwork_file_transfer_id: Some(129), chapter_count: None }), playback_attributes: None }
@@ -783,6 +783,7 @@ impl CsmSession for CarPlayClientSession {
                 },
                 &_handle,
             )?;
+            self.bridge.on_car_power_negotiated();
         }
 
         if packet.cast::<StartPowerUpdates>().is_some() {

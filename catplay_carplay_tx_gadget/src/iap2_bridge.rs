@@ -36,6 +36,7 @@ struct Car {
     handle: CsmClientHandleRef,
     info: IdentificationInformation,
     authenticated: bool,
+    power_negotiated: bool,
 
     /// The location data it was last asked for
     location: Option<StartLocationInformation>,
@@ -134,6 +135,7 @@ impl Iap2Bridge {
             handle,
             info,
             authenticated: false,
+            power_negotiated: false,
             location: None,
             now_playing: None,
             pending_cover_art: None,
@@ -152,6 +154,15 @@ impl Iap2Bridge {
         let mut state = self.lock();
         if let Some(car) = state.car.as_mut() {
             car.authenticated = true;
+        }
+        state.sync_location();
+    }
+
+    /// The car has told how much power it provides, and has got its answer.
+    pub(crate) fn on_car_power_negotiated(&self) {
+        let mut state = self.lock();
+        if let Some(car) = state.car.as_mut() {
+            car.power_negotiated = true;
         }
         state.sync_location();
     }
@@ -287,7 +298,7 @@ impl State {
 
     /// Asks the car for exactly the location data that the iPhone wants and the car has.
     fn sync_location(&mut self) {
-        let Some(car) = self.car.as_mut().filter(|car| car.authenticated) else {
+        let Some(car) = self.car.as_mut().filter(|car| car.is_ready()) else {
             return;
         };
         let wanted = self
@@ -356,6 +367,11 @@ macro_rules! retain_requested {
 }
 
 impl Car {
+    /// Whether it can be asked for something. Some cars may not cope with that before power is negotiated.
+    fn is_ready(&self) -> bool {
+        self.authenticated && (self.power_negotiated || !self.info.wants_tx(PowerSourceUpdate::PACKET_ID))
+    }
+
     fn send(&self, packet: &dyn AsCsmPacket) {
         debug!("<- Bridged packet: {:?}", packet.as_csm());
         if let Err(err) = self.handle.send(packet) {
@@ -743,13 +759,17 @@ mod tests {
         }))
     }
 
-    fn connect_car(bridge: &Iap2Bridge, info: IdentificationInformation) -> (Arc<CarLink>, u64) {
-        let link = Arc::new(CarLink {
+    fn car_link() -> Arc<CarLink> {
+        Arc::new(CarLink {
             remote: CsmRemote::usb_gadget(),
             packets: Default::default(),
             files: Default::default(),
             next_file: Mutex::new(127),
-        });
+        })
+    }
+
+    fn connect_car(bridge: &Iap2Bridge, info: IdentificationInformation) -> (Arc<CarLink>, u64) {
+        let link = car_link();
         let id = bridge.connect_car(link.clone(), info);
         bridge.on_car_authenticated();
         (link, id)
@@ -802,6 +822,50 @@ mod tests {
 
         disconnect_iphone(&bridge, session).await;
         assert_eq!(car.received::<StopLocationInformation>().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn car_is_asked_for_locations_after_power_is_negotiated() {
+        use crate::carplay_client_session::CarPlayClientSession;
+        use catplay_iap2_client::CsmSession;
+
+        let mut info = gps_car();
+        info.messages_sent_by_accessory = [LocationInformation::PACKET_ID, PowerSourceUpdate::PACKET_ID][..].into();
+
+        // The iPhone may want them before the car is there, or any time later
+        for step in 0..3 {
+            let bridge = Iap2Bridge::default();
+            let iphone = bridge.open_iphone(None);
+            let link = car_link();
+            let mut car = CarPlayClientSession::new(bridge.clone());
+            let packets: [CsmPacketBox; 3] = [
+                info.clone().into(),
+                AuthenticationResponse::default().into(),
+                PowerSourceUpdate::default().into(),
+            ];
+            for (i, packet) in packets.into_iter().enumerate() {
+                if i == step {
+                    iphone_event(&bridge, all_locations());
+                }
+                assert!(
+                    !link
+                        .packets
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .any(|packet| packet.cast::<StartLocationInformation>().is_some())
+                );
+                car.respond(packet, link.clone()).await.unwrap();
+            }
+
+            let sent = mem::take(&mut *link.packets.lock().unwrap());
+            let [.., power, location] = &sent[..] else {
+                panic!("{sent:?}");
+            };
+            assert!(power.cast::<PowerUpdate>().is_some(), "{sent:?}");
+            assert!(location.cast::<StartLocationInformation>().is_some(), "{sent:?}");
+            drop(iphone);
+        }
     }
 
     #[tokio::test]
