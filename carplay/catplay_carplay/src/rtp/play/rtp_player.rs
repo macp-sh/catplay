@@ -225,12 +225,13 @@ impl<T: AudioDecoder> RtpPlayer<T> {
                         "Concealed {decoded_samples} samples x frame_size_in_samples {}",
                         frame_size_in_samples
                     );
-                    self.ring.write_commit(decoded_samples);
-
-                    let decoded_frames = decoded_samples / frame_size_in_samples;
-                    let used = decoded_frames.min(gap_frames);
-                    gap_frames -= used;
-                    continue;
+                    // A concealed packet can be longer than the gap. The rest of it would delay everything that follows.
+                    let used = (decoded_samples / frame_size_in_samples).min(gap_frames);
+                    if used > 0 {
+                        self.ring.write_commit(used * frame_size_in_samples.get());
+                        gap_frames -= used;
+                        continue;
+                    }
                 }
                 _ => {}
             }
@@ -241,6 +242,60 @@ impl<T: AudioDecoder> RtpPlayer<T> {
             // self.ring.write_default(gap_samples);
             self.ring.advance_timeline(gap_samples);
             break;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        audio::{AudioStreamBasicDescription, RingSegment},
+        rtp::{RtpHeader, RtpPacketBorrow},
+    };
+    use std::convert::Infallible;
+
+    /// Conceals 8 samples at a time.
+    struct Decoder;
+
+    impl AudioDecoder for Decoder {
+        type Error = Infallible;
+        type Sample = i16;
+
+        fn output_type(&self) -> AudioStreamBasicDescription {
+            AudioStreamBasicDescription::fill_pcm(16_000, 16, 16, 1, false)
+        }
+
+        fn decode(&mut self, data: &[u8], output: &mut [i16]) -> Result<(usize, usize), Infallible> {
+            output[..data.len()].fill(1);
+            Ok((data.len(), data.len()))
+        }
+
+        fn conceal_lost_packet(&mut self, output: &mut [i16]) -> Result<usize, Infallible> {
+            output[..8].fill(2);
+            Ok(8)
+        }
+    }
+
+    #[test]
+    fn concealment_is_as_long_as_the_gap() {
+        for gap in [3, 8, 13] {
+            let one = NonZeroUsize::MIN;
+            let (mut player, ring) = RtpPlayer::new(Decoder, one, one, Duration::ZERO, Instant::now());
+            for (seq, ts) in [(0, 0), (2, 4 + gap)] {
+                let mut header = RtpHeader::from_buf(&[0x80, 0x60, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]).unwrap();
+                header.sequence_number = seq;
+                header.timestamp = ts;
+                player.push(&RtpPacketBorrow::new(header, &mut [0; 4]));
+            }
+            let mut expected = vec![1; 4];
+            expected.extend(vec![2; gap as usize]);
+            expected.extend([1; 4]);
+            assert_eq!(
+                ring.iter_segments(usize::MAX, false)
+                    .collect::<Vec<_>>(),
+                [RingSegment::Data(&expected)]
+            );
         }
     }
 }
