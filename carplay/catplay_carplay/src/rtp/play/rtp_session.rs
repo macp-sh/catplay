@@ -5,7 +5,7 @@ use std::{
 
 use catplay_tokio::{UdpSession, UdpSocketPeer};
 use catplay_util::{Deadline, EventSleeper};
-use log::debug;
+use log::{debug, warn};
 
 use crate::{
     audio::{AudioPlayerBox, AudioPlayerEvent, codec::AudioDecoder},
@@ -23,6 +23,7 @@ pub struct RtpSession<C: AudioDecoder> {
     playing: bool,
     anchored: bool,
     stopped: bool,
+    undecodable: u64,
     #[sleep]
     start_deadline: Deadline,
 }
@@ -70,6 +71,7 @@ impl<C: AudioDecoder> RtpSession<C> {
             playing: false,
             anchored: false,
             stopped: false,
+            undecodable: 0,
             start_deadline: Deadline::Never,
         };
 
@@ -122,7 +124,17 @@ impl<C: AudioDecoder> RtpSession<C> {
         // TODO: detect player `read_head` stall, rewind and restart
         // TODO: timeout when there are no incoming packets for too long
 
-        let packet = self.codec.decode(data)?;
+        // An error would end the whole stream. A packet that can't be read is a lost one, and the next good one fills its gap.
+        let packet = match self.codec.decode(data) {
+            Ok(packet) => packet,
+            Err(err) => {
+                self.undecodable += 1;
+                if self.undecodable.is_power_of_two() {
+                    warn!("Dropped an undecodable RTP packet, {} so far: {err}", self.undecodable);
+                }
+                return Ok(());
+            }
+        };
         debug!("New RTP packet: {:?}", packet.header());
 
         if let Some(player) = self.player.as_mut() {
@@ -234,10 +246,10 @@ mod tests {
         assert!(playback.lock().unwrap().events.is_empty());
         // Even an invalid first datagram anchors the session. It neither
         // starts playback nor schedules Start without decoded audio.
-        assert!(session.on_recv(&mut []).is_err());
+        session.on_recv(&mut []).unwrap();
         assert_eq!(playback.lock().unwrap().events, [AudioPlayerEvent::Anchor]);
         assert!(matches!(session.start_deadline, Deadline::Never));
-        assert!(session.on_recv(&mut []).is_err());
+        session.on_recv(&mut []).unwrap();
         assert_eq!(playback.lock().unwrap().events, [AudioPlayerEvent::Anchor]);
         let header = RtpHeader::from_buf(&[0x80, 0x60, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]).unwrap();
         let mut packet = header.to_buf().to_vec();
@@ -292,6 +304,46 @@ mod tests {
                 .iter_segments(4, false)
                 .collect::<Vec<_>>(),
             [crate::audio::RingSegment::Data(&[1, 2, 3, 4])]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_corrupt_packet_only_leaves_a_gap() {
+        let secret = [7; 32];
+        let playback = Arc::new(Mutex::new(Playback::default()));
+        let mut session = RtpSession::new_with_cipher(
+            RtpCipher::ChaCha(RtpChaChaDecoder::new(secret, 1, true)),
+            Duration::from_millis(20),
+            Decoder,
+            Box::new(Player(playback.clone())),
+        )
+        .unwrap();
+        let mut sender = RtpCipher::ChaCha(RtpChaChaDecoder::new(secret, 1, false));
+        for i in 0..3u8 {
+            let mut buf = [0; 128];
+            buf[crate::rtp::RTP_HEADER_SIZE..][..4].fill(i + 1);
+            let mut header = RtpHeader::from_buf(&[0x80, 0x60, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]).unwrap();
+            header.sequence_number = i.into();
+            header.timestamp = u32::from(i) * 4;
+            let packet = sender.encode(&mut buf, 4, &header).unwrap();
+            if i == 1 {
+                packet[crate::rtp::RTP_HEADER_SIZE] ^= 1;
+            }
+            session.on_recv(packet).unwrap();
+        }
+        let playback = playback.lock().unwrap();
+        assert_eq!(
+            playback
+                .ring
+                .as_ref()
+                .unwrap()
+                .iter_segments(usize::MAX, false)
+                .collect::<Vec<_>>(),
+            [
+                crate::audio::RingSegment::Data(&[1; 4]),
+                crate::audio::RingSegment::Gap(4),
+                crate::audio::RingSegment::Data(&[3; 4])
+            ]
         );
     }
 }
