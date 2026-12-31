@@ -78,8 +78,12 @@ impl AirPlayReceiver {
 
         // --- Main Audio - SpeechRecognition (Siri) ---
         r.audio_formats.push(AudioFormatStruct {
-            audio_input_formats: Some(AudioFormat::PCM_24000_MONO | AudioFormat::OPUS_24000_MONO),
-            audio_output_formats: Some(AudioFormat::PCM_24000_MONO | AudioFormat::OPUS_24000_MONO),
+            audio_input_formats: Some(
+                AudioFormat::PCM_16000_MONO | AudioFormat::PCM_24000_MONO | AudioFormat::OPUS_16000_MONO | AudioFormat::OPUS_24000_MONO,
+            ),
+            audio_output_formats: Some(
+                AudioFormat::PCM_16000_MONO | AudioFormat::PCM_24000_MONO | AudioFormat::OPUS_16000_MONO | AudioFormat::OPUS_24000_MONO,
+            ),
             stream_type: StreamType::MainAudio,
             audio_type: Some(AudioType::SpeechRecognition),
         });
