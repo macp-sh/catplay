@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 use catplay_carplay::{
     audio::{
         AudioPlayer, AudioPlayerEvent, AudioRecorder, AudioRecorderControl, AudioRecorderEvent, AudioStreamBasicDescription, RingConsumer,
-        RingProducer,
+        RingProducer, RingSegment,
     },
     carplay_tx::TeardownGuard,
     msg::StreamType,
@@ -21,6 +21,32 @@ struct ProxyState {
     /// Mirrors [AudioRecorderControl::is_running], which nobody else changes, without its lock.
     recorder_running: bool,
     stopped: bool,
+    mono_to_stereo: bool,
+}
+
+/// Like [RingProducer::transfer_from], but writes every sample twice. Returns the number of samples written.
+fn transfer_mono_to_stereo(destination: &mut RingProducer<i16>, source: &mut RingConsumer<i16>) -> usize {
+    let free = destination
+        .capacity()
+        .saturating_sub(destination.stat().readable);
+    let mut transferred = 0;
+    for segment in source.iter_segments(free / 2, false) {
+        match segment {
+            RingSegment::Data(samples) => {
+                let mut stereo = [0; 512];
+                for mono in samples.chunks(stereo.len() / 2) {
+                    for (frame, sample) in stereo.chunks_exact_mut(2).zip(mono) {
+                        frame.fill(*sample);
+                    }
+                    destination.write(&stereo[..mono.len() * 2]);
+                }
+            }
+            RingSegment::Gap(n) | RingSegment::Overflow(n) => destination.advance_timeline(n * 2),
+            RingSegment::Underflow(_) => unreachable!("underflow emission is disabled"),
+        }
+        transferred += segment.len() * 2;
+    }
+    transferred
 }
 
 impl ProxyState {
@@ -64,11 +90,16 @@ impl ProxyShared {
             playing,
             recorder_ready,
             recorder_running,
+            mono_to_stereo,
             ..
         } = &mut *state;
         if let (Some(source), Some(destination), Some(control)) = (source, destination, control) {
             if *playing && *recorder_ready {
-                let transferred = destination.transfer_from(source);
+                let transferred = if *mono_to_stereo {
+                    transfer_mono_to_stereo(destination, source)
+                } else {
+                    destination.transfer_from(source)
+                };
                 if transferred > 0 {
                     control.added_data_to_ring();
                 }
@@ -92,7 +123,22 @@ pub struct PcmProxyPlayer {
 
 impl PcmProxyPlayer {
     pub fn pair() -> (PcmProxyPlayer, PcmProxyRecorder) {
-        let shared = Arc::new(ProxyShared::default());
+        Self::new_pair(false)
+    }
+
+    /// For a player that gets mono, and a recorder that wants stereo.
+    pub fn mono_to_stereo_pair() -> (PcmProxyPlayer, PcmProxyRecorder) {
+        Self::new_pair(true)
+    }
+
+    fn new_pair(mono_to_stereo: bool) -> (PcmProxyPlayer, PcmProxyRecorder) {
+        let shared = Arc::new(ProxyShared {
+            state: Mutex::new(ProxyState {
+                mono_to_stereo,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
         let worker = shared.clone();
         let task = tokio::spawn(async move {
             loop {
@@ -394,5 +440,43 @@ mod tests {
             recorder.on_event(AudioRecorderEvent::DrainedDataFromRing);
         }
         assert!(control.is_running());
+    }
+
+    #[tokio::test]
+    async fn mono_fills_both_channels_and_keeps_its_gaps() {
+        let (mut player, mut recorder) = PcmProxyPlayer::mono_to_stereo_pair();
+        let (mut input, source) = RingBuffer::spsc(8192);
+        let (mut destination, output) = RingBuffer::spsc(8);
+        let capacity = destination.capacity();
+        // More than fits at once
+        let samples: Vec<i16> = (0..capacity as i16).collect();
+        input.write(&samples);
+        input.advance_timeline(100);
+        input.write(&[7; 50]);
+        player.init(source, format()).unwrap();
+        recorder
+            .init(destination, format(), AudioRecorderControl::default())
+            .unwrap();
+        recorder.on_event(AudioRecorderEvent::Start);
+        player.on_event(AudioPlayerEvent::Start);
+
+        let (mut received, mut missing) = (Vec::new(), 0);
+        while received.len() + missing < (capacity + 150) * 2 {
+            assert!(player.shared.synchronize());
+            for segment in output.iter_segments(usize::MAX, false) {
+                match segment {
+                    RingSegment::Data(data) => received.extend_from_slice(data),
+                    RingSegment::Gap(n) => missing += n,
+                    other => panic!("unexpected destination segment: {other:?}"),
+                }
+            }
+        }
+        let expected: Vec<i16> = samples
+            .into_iter()
+            .chain([7; 50])
+            .flat_map(|sample| [sample; 2])
+            .collect();
+        assert_eq!(received, expected);
+        assert_eq!(missing, 200);
     }
 }

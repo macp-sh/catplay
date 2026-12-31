@@ -11,13 +11,13 @@ use catplay_carplay::{
 /// https://github.com/catplay-labs/catplay/issues/77
 pub(super) fn filter_audio_sample_rates(iphone: &mut [AudioFormatStruct], car: &[AudioFormatStruct]) {
     for entry in iphone {
-        let car_output = car_formats(car, entry, |other| other.audio_output_formats);
+        let car_output = car_formats(car, entry.stream_type, entry.audio_type, |other| other.audio_output_formats);
         let output = entry
             .audio_output_formats
             .map(|formats| with_pcm_rate_in(formats, car_output));
 
         if let Some(voice) = entry.audio_input_formats {
-            let car_input = car_formats(car, entry, |other| other.audio_input_formats);
+            let car_input = car_formats(car, entry.stream_type, entry.audio_type, |other| other.audio_input_formats);
             let playable = with_pcm_rate_in(voice, car_output);
             let duplex = with_pcm_rate_in(playable, car_input);
             // No rate suits both if the car lists no microphone, or one that differs from its speakers
@@ -32,20 +32,37 @@ pub(super) fn filter_audio_sample_rates(iphone: &mut [AudioFormatStruct], car: &
     }
 }
 
-/// What the car lists in one direction for the stream that an entry of the iPhone ends up in.
+/// The stereo format to open on the car for a mono one that it doesn't list, if it lists that.
+pub(crate) fn stereo_for_unlisted_mono(
+    car: &[AudioFormatStruct],
+    stream_type: StreamType,
+    audio_type: AudioType,
+    mono: AudioStreamBasicDescription,
+) -> Option<AudioFormat> {
+    if mono.channels() != 1 {
+        return None;
+    }
+    let listed = car_formats(car, stream_type, Some(audio_type), |other| other.audio_output_formats);
+    let stereo = AudioFormat::try_from(AudioStreamBasicDescription::fill_pcm(mono.sample_rate, 16, 16, 2, false)).ok()?;
+    let mono = AudioFormat::try_from(mono).ok()?;
+    (!listed.contains(mono) && listed.contains(stereo)).then_some(stereo)
+}
+
+/// What the car lists in one direction for a stream of the iPhone.
 fn car_formats(
     car: &[AudioFormatStruct],
-    entry: &AudioFormatStruct,
+    stream_type: StreamType,
+    audio_type: Option<AudioType>,
     direction: impl Fn(&AudioFormatStruct) -> Option<AudioFormat>,
 ) -> AudioFormat {
     // AudioProxyUtil opens MainHighAudio on the car as MainAudio.
-    let stream_type = match entry.stream_type {
+    let stream_type = match stream_type {
         StreamType::MainHighAudio => StreamType::MainAudio,
         stream_type => stream_type,
     };
     // Prefer the specific audio type, then the catch-all capabilities. An entry
     // that leaves this direction out doesn't count.
-    [entry.audio_type, None, Some(AudioType::Compatibility), Some(AudioType::Default)]
+    [audio_type, None, Some(AudioType::Compatibility), Some(AudioType::Default)]
         .into_iter()
         .map(|audio_type| {
             car.iter()
@@ -252,6 +269,21 @@ mod tests {
         filter_audio_sample_rates(&mut info, &[entry(None, Some(K8), K8 | K48)]);
         assert_eq!(info[0].audio_input_formats, Some(K8));
         assert_eq!(info[0].audio_output_formats, Some(K8 | K48));
+    }
+
+    #[test]
+    fn mono_becomes_stereo_only_where_the_car_lists_no_mono() {
+        let pcm = |rate, channels| AudioStreamBasicDescription::fill_pcm(rate, 16, 16, channels, false);
+        let stereo = |formats, asbd| {
+            let car = [car_format(StreamType::MainAudio, None, formats)];
+            stereo_for_unlisted_mono(&car, StreamType::MainAudio, AudioType::Alert, asbd)
+        };
+        let (mono48, stereo48) = (AudioFormat::PCM_48000_MONO, AudioFormat::PCM_48000_STEREO);
+        assert_eq!(stereo(AudioFormat::PCM_16000_MONO | stereo48, pcm(48_000, 1)), Some(stereo48));
+        assert_eq!(stereo(AudioFormat::PCM_16000_MONO | stereo48, pcm(16_000, 1)), None);
+        assert_eq!(stereo(mono48 | stereo48, pcm(48_000, 1)), None);
+        assert_eq!(stereo(stereo48, pcm(48_000, 2)), None);
+        assert_eq!(stereo(AudioFormat::PCM_44100_STEREO, pcm(48_000, 1)), None);
     }
 
     #[test]

@@ -8,7 +8,7 @@ use catplay_carplay::{
 };
 use log::{debug, error};
 
-use crate::proxy::pcm_proxy::PcmProxyPlayer;
+use crate::{proxy::pcm_proxy::PcmProxyPlayer, proxy_rpc::audio_info::stereo_for_unlisted_mono};
 
 pub struct AudioProxyUtil;
 
@@ -26,11 +26,21 @@ impl AudioProxyUtil {
             "Starting stream {stream_type:?} with {audio_format:?}; mapped pcm is {:?}",
             AudioFormat::try_from(pcm_format)
         );
-        let audio_format = AudioFormat::try_from(pcm_format).map_err(|_| RtspError::Unknown)?;
+        let mut audio_format = AudioFormat::try_from(pcm_format).map_err(|_| RtspError::Unknown)?;
 
         // Open a proxy audio stream towards the car
 
-        let audio_pair = PcmProxyPlayer::pair();
+        // Not with a microphone, which runs in the same format
+        let stereo = (!duplex)
+            .then(|| stereo_for_unlisted_mono(&car.info_cached().audio_formats, stream_type, audio_type, pcm_format))
+            .flatten();
+        let audio_pair = match stereo {
+            Some(stereo) => {
+                audio_format = stereo;
+                PcmProxyPlayer::mono_to_stereo_pair()
+            }
+            None => PcmProxyPlayer::pair(),
+        };
         let mut mic_player = None;
         let mut pending_mic = None;
 
